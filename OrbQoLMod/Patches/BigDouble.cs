@@ -113,6 +113,52 @@ using UnityEngine;
 #if UNITY_2017_1_OR_NEWER
 [Serializable]
 #endif
+    internal sealed class BigDoubleExternal
+    {
+        public readonly double Sign;
+        public readonly double Mag;
+        public readonly double Layer;
+
+        public BigDoubleExternal(double sign, double mag, double layer)
+        {
+            Sign = sign;
+            Mag = mag;
+            Layer = layer;
+        }
+    }
+
+    internal static class BigDoubleExternals
+    {
+        private static readonly object Sync = new();
+        private static readonly List<BigDoubleExternal> Values = new();
+        private static readonly Dictionary<(double, double, double), int> Lookup = new();
+
+        public static int Add(double sign, double mag, double layer)
+        {
+            lock (Sync)
+            {
+                (double, double, double) key = (sign, mag, layer);
+                if (Lookup.TryGetValue(key, out int index))
+                {
+                    return index;
+                }
+
+                index = Values.Count;
+                Values.Add(new BigDoubleExternal(sign, mag, layer));
+                Lookup[key] = index;
+                return index;
+            }
+        }
+
+        public static BigDoubleExternal Get(int index)
+        {
+            lock (Sync)
+            {
+                return Values[index];
+            }
+        }
+    }
+
     [Serializable]
     [StructLayout(LayoutKind.Sequential)]
     public struct BigDouble : IComparable, IComparable<BigDouble>, IEquatable<BigDouble>, IFormattable {
@@ -472,12 +518,22 @@ using UnityEngine;
         private static readonly LRUCache<string, BigDouble> fromStringCache = new(DEFAULT_FROM_STRING_CACHE_SIZE);
 
         private const ulong NEW_FORMAT_MARKER = 0x8000000000000000UL;
+        private const ulong EXTERNAL_MARKER = 0xC000000000000000UL;
+        private const ulong MARKER_BITS_MASK = 0xC000000000000000UL;
+        private const ulong EXTERNAL_INDEX_MASK = 0x3FFFFFFFFFFFFFFFUL;
         private const ulong SIGN_BITS_MASK = 0x3000000000000000UL;
         private const ulong LAYER_BITS_MASK = 0x0FFFFFFFFFFFFFFFUL;
         private const double MAX_LAYER = 1152921504606846975.0;
 
+        private bool IsExternal => (layerStorage & MARKER_BITS_MASK) == EXTERNAL_MARKER;
+
+        private int ExternalIndex => (int)(layerStorage & EXTERNAL_INDEX_MASK);
+
         public double sign {
             get {
+                if (IsExternal) {
+                    return BigDoubleExternals.Get(ExternalIndex).Sign;
+                }
                 if (layerStorage == 0) {
                     return 0;
                 }
@@ -485,34 +541,81 @@ using UnityEngine;
                 return (int)((layerStorage & SIGN_BITS_MASK) >> 60) - 1;
             }
             set {
+                if (IsExternal) {
+                    BigDoubleExternal current = BigDoubleExternals.Get(ExternalIndex);
+                    SetExternal(value, current.Mag, current.Layer);
+                    return;
+                }
+
                 ulong signCode = value > 0 ? 2UL : value < 0 ? 0UL : 1UL;
                 layerStorage = NEW_FORMAT_MARKER | signCode << 60 | layerStorage & LAYER_BITS_MASK;
             }
         }
 
-        public double mag;
+        private double magBits;
         private ulong layerStorage;
 
-        public double layer {
-            get => layerStorage & LAYER_BITS_MASK;
+        public double mag {
+            get => IsExternal ? BigDoubleExternals.Get(ExternalIndex).Mag : magBits;
             set {
-                ulong layerBits;
-
-                if (double.IsInfinity(value)) {
-                    layerBits = LAYER_BITS_MASK;
-                }
-                else if (!(value > 0)) {
-                    layerBits = 0;
-                }
-                else if (value >= MAX_LAYER) {
-                    layerBits = LAYER_BITS_MASK;
-                }
-                else {
-                    layerBits = (ulong)value & LAYER_BITS_MASK;
+                if (IsExternal) {
+                    BigDoubleExternal current = BigDoubleExternals.Get(ExternalIndex);
+                    SetExternal(current.Sign, value, current.Layer);
+                    return;
                 }
 
-                layerStorage = NEW_FORMAT_MARKER | layerStorage & SIGN_BITS_MASK | layerBits;
+                magBits = value;
             }
+        }
+
+        public double layer {
+            get => IsExternal ? BigDoubleExternals.Get(ExternalIndex).Layer : layerStorage & LAYER_BITS_MASK;
+            set {
+                double currentSign = sign;
+                double currentMag = mag;
+
+                if (double.IsNaN(value) || !(value > 0)) {
+                    SetInline(currentSign, currentMag, 0);
+                    return;
+                }
+                if (double.IsInfinity(value) || value >= MAX_LAYER) {
+                    if (!double.IsNaN(value) && !double.IsInfinity(value) && value > MAX_LAYER) {
+                        SetExternal(currentSign, currentMag, value);
+                    }
+                    else {
+                        SetInline(currentSign, currentMag, MAX_LAYER);
+                    }
+                    return;
+                }
+
+                SetInline(currentSign, currentMag, value);
+            }
+        }
+
+        private void SetExternal(double signValue, double magValue, double layerValue)
+        {
+            int index = BigDoubleExternals.Add(signValue, magValue, layerValue);
+            magBits = magValue;
+            layerStorage = EXTERNAL_MARKER | (ulong)(uint)index;
+        }
+
+        private void SetInline(double signValue, double magValue, double layerValue)
+        {
+            ulong signCode = signValue > 0 ? 2UL : signValue < 0 ? 0UL : 1UL;
+            ulong layerBits;
+
+            if (double.IsInfinity(layerValue) || layerValue >= MAX_LAYER) {
+                layerBits = LAYER_BITS_MASK;
+            }
+            else if (!(layerValue > 0)) {
+                layerBits = 0;
+            }
+            else {
+                layerBits = (ulong)layerValue & LAYER_BITS_MASK;
+            }
+
+            magBits = magValue;
+            layerStorage = NEW_FORMAT_MARKER | signCode << 60 | layerBits;
         }
 
         public BigDouble(BigDouble value) {
@@ -3297,6 +3400,16 @@ using UnityEngine;
             return fromString(value);
         }
 
+        // Interop with the game's legacy 16-byte type. These make the patched
+        // game API usable directly from BE BigDouble math without manual bridging.
+        public static implicit operator BigDouble(global::BigDouble value) {
+            return OrbQoLMod.Patches.BigDoubleBridge.ToNew(value);
+        }
+
+        public static implicit operator global::BigDouble(BigDouble value) {
+            return OrbQoLMod.Patches.BigDoubleBridge.ToOld(value);
+        }
+
         public override int GetHashCode() {
             unchecked {
                 int hash = 17;
@@ -3862,13 +3975,15 @@ namespace OrbQoLMod.Patches
     {
         private const ulong FormatTagMask = 0xC000000000000000UL;
         private const ulong FormatTag = 0x8000000000000000UL;
+        private const ulong ExternalTag = 0xC000000000000000UL;
 
         public static NewBigDouble ToNew(OldBigDouble value)
         {
             var fields = new BigDoubleOldFields { Value = value };
             ulong rawExponent = (ulong)fields.Exponent;
 
-            if ((rawExponent & FormatTagMask) == FormatTag)
+            if ((rawExponent & FormatTagMask) == FormatTag
+                || (rawExponent & FormatTagMask) == ExternalTag)
             {
                 return new BigDoubleUnion { Old = value }.New;
             }
@@ -3879,6 +3994,88 @@ namespace OrbQoLMod.Patches
         public static OldBigDouble ToOld(NewBigDouble value)
         {
             return new BigDoubleUnion { New = value }.Old;
+        }
+    }
+
+    // Helpers for deciding when a value is too small to affect a BE calculation.
+    // BreakEternity addition collapses to the larger operand once the inputs are
+    // more than ~16 orders of magnitude apart, so callers can skip the work and
+    // use the larger value directly. Layers are not a magnitude ordering (a
+    // layer-0 value can be close to a layer-1 value), so compare actual
+    // log10 magnitudes instead.
+    internal static class BigDoubleMath
+    {
+        private static double Log10Magnitude(NewBigDouble value)
+        {
+            if (value.sign == 0)
+            {
+                return double.NegativeInfinity;
+            }
+
+            double mag = Math.Abs(value.mag);
+            if (value.layer <= 0)
+            {
+                return mag == 0 ? 0 : Math.Log10(mag);
+            }
+
+            if (value.layer == 1)
+            {
+                return mag;
+            }
+
+            if (value.layer == 2 && mag < 308)
+            {
+                return Math.Pow(10, mag);
+            }
+
+            return double.PositiveInfinity;
+        }
+
+        public static bool IsNegligible(NewBigDouble value, NewBigDouble reference)
+        {
+            if (value.sign == 0)
+            {
+                return true;
+            }
+
+            if (reference.sign == 0)
+            {
+                return false;
+            }
+
+            return Log10Magnitude(value) + 16.0 < Log10Magnitude(reference);
+        }
+
+        public static bool CanRepresentDifference(NewBigDouble left, NewBigDouble right)
+        {
+            double leftLog = Log10Magnitude(left);
+            double rightLog = Log10Magnitude(right);
+            if (double.IsInfinity(leftLog) || double.IsInfinity(rightLog))
+            {
+                return false;
+            }
+
+            return Math.Abs(leftLog - rightLog) <= 16.0;
+        }
+
+        public static NewBigDouble SubtractOrKeep(NewBigDouble value, NewBigDouble other)
+        {
+            if (value <= other)
+            {
+                return NewBigDouble.Zero;
+            }
+
+            if (IsNegligible(other, value))
+            {
+                return value;
+            }
+
+            if (!CanRepresentDifference(value, other))
+            {
+                return NewBigDouble.Zero;
+            }
+
+            return value - other;
         }
     }
 
@@ -4849,6 +5046,28 @@ namespace OrbQoLMod.Patches
         public static void WriteJson(BreakInfinity.BigDoubleConverter instance, JsonWriter writer, OldBigDouble value, JsonSerializer serializer)
         {
             writer.WriteValue(BigDoubleBridge.ToNew(value).ToString());
+        }
+    }
+
+    [HarmonyPatch(typeof(OldBigDouble), nameof(OldBigDouble.ToString), new Type[0])]
+    internal static class BigDouble_ToString
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(ref OldBigDouble __instance, ref string __result)
+        {
+            __result = Utils.BeautifyNumber(__instance, true, OldBigDouble.Zero);
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(OldBigDouble), nameof(OldBigDouble.ToString), new[] { typeof(string), typeof(IFormatProvider) })]
+    internal static class BigDouble_ToStringFormat
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(ref OldBigDouble __instance, ref string __result)
+        {
+            __result = Utils.BeautifyNumber(__instance, true, OldBigDouble.Zero);
+            return false;
         }
     }
 }

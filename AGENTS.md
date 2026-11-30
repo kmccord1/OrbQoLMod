@@ -15,6 +15,13 @@ This is a BepInEx 5 plugin for **Orb of Creation**. It uses **HarmonyX** (the Ha
 - `BigDouble.cs` — the BreakEternity `BigDouble` replacement, LRU cache, forwarders, and serialization patches. This is a large generated compatibility layer; keep the redirect strategy intact when editing.
 - `Utils.cs`, `RatingReport.cs`, `ResourceSO.cs`, etc. — targeted gameplay/QoL patches.
 
+## Patch naming and file conventions
+
+- Patch files are named after the original game file/type they patch: `ResourceSO.cs`, `ExperienceContainer.cs`, `AdvancementSO.cs`, and so on.
+- Harmony patch classes are named `<PatchedType>_<PatchedMember>`: `ResourceSO_CheckIfLeveledUp`, `ExperienceContainer_GetGainedLevelsList`, `AdvancementSO_GainLevels`. Constructors use `<PatchedType>_Constructor` or `<PatchedType>_CopyConstructor`.
+- Reusable non-patch logic for a patched type goes in a `<PatchedType>_Helpers` class in that type's patch file. Do not introduce ad-hoc helper class names for patch support code.
+- Keep patches for different game types in their own files. If a feature needs to patch another type, put those patches in that type's file and share state through the relevant `_Helpers` class.
+
 ## Current patch architecture
 
 ### BigDouble replacement
@@ -65,6 +72,21 @@ The following old `BigDouble` members are value-type instance methods that retur
 They are **not** patched. Instead, `BigDoubleStructCallRedirectPatch` rewrites `call`, `callvirt`, `ldftn`, and `ldvirtftn` instructions at their call sites to `FW_*` forwarders (including by-value `*Delegate` variants). The scan covers `Assembly-CSharp`, `Assembly-CSharp-firstpass`, and `OrbQoLMod` itself.
 
 Old `BigDouble` constructors are also left unpatched. They call the patched static `Normalize`/`FromMantissaExponentNoNormalize` methods and initialize correctly without a struct-return detour.
+
+### Patch code and BE BigDoubles
+
+Do patch arithmetic in the new BreakEternity type. Alias it per file, inside the namespace block:
+
+```csharp
+namespace OrbQoLMod.Patches
+{
+    using BigDouble = BreakEternity.BigDouble;
+```
+
+- `BreakEternity.BigDouble` has implicit conversions to/from `global::BigDouble`, so game API values can be assigned and passed directly; the conversions bridge through `BigDoubleBridge`.
+- Harmony-facing signatures and `HarmonyPatch` type arrays must use `global::BigDouble` (the legacy 16-byte ABI). Prefix/postfix parameters have to match the game signature exactly.
+- Use `.log10()` / `.log(BigDouble)` (returns BE `BigDouble`). The static `BigDouble.Log10` returns a `double` and loses range at large layers.
+- Do not trust subtraction for very large values: BE addition/subtraction returns the larger operand once either operand is layer 2+ or the magnitudes differ by more than ~16 orders. Use `BigDoubleMath.IsNegligible`, `BigDoubleMath.CanRepresentDifference`, and `BigDoubleMath.SubtractOrKeep` to skip the difference and set the result directly.
 
 ### Patch behavior notes
 
@@ -218,6 +240,46 @@ Rules for this project:
 
 The BigDouble redirects in `Patches/BigDouble.cs` follow these rules. Preserve them when adding new patches.
 
+## Real-save headless testing (`-testsave`)
+
+Gameplay/save changes must be exercised against a real save. Launching with `-testsave`:
+
+- boots straight into the `Main` scene (no menu interaction),
+- forces save slot 1 (or `-testsave-slot <n>`),
+- copies `ooc_save_<slot>.sav` and its `.bak.sav` into `<Application.persistentDataPath>/orbqolmod-testsave/`,
+- redirects every `SaveStateManager` save path there and allows saving to the temp copy,
+- keeps delete and PlayerPrefs write entry points disabled.
+
+The real save files are only read once to make the copy; the game never opens them for writing. Do not redirect any save path back to the real save directory.
+
+Use the helper script for the full path (it requests a temp save near the end, verifies the temp save was written, and verifies the real save hashes are unchanged):
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File scripts/TestSave.ps1
+```
+
+Direct launch (the script wraps this):
+
+```powershell
+& "<game>\Orb Of Creation.exe" -batchmode -nographics -testsave -logFile <path>
+```
+
+Options: `-Slot <n>` (default 1), `-Seconds <n>` (default 15, time the loaded save runs), `-VerboseLogs`. The script exits non-zero if READY is not reached, the save is not loaded, the temp save was not written, any log exception is found, or any real `ooc_save_*` file changed.
+
+Markers to look for in `BepInEx/LogOutput.log`:
+
+```text
+[TestSave] enabled slot=1 writable=true ...
+[TestSave] scene-loaded=Main
+[TestSave] save-loaded=True slot=1
+[TestSave] READY saveFound=True slot=1
+[TestSave] save-request received
+[TestSave] save-requested slot=1 path=...orbqolmod-testsave\ooc_save_1.sav
+[TestSave] save-complete exists=True
+```
+
+The game does not exit on its own; terminate only the `-testsave` process tree (the script does this). Never launch the game windowed from an agent — windowed/UI verification remains user-run.
+
 ## Development checklist
 
 1. Identify the target method and its exact overload.
@@ -225,5 +287,6 @@ The BigDouble redirects in `Patches/BigDouble.cs` follow these rules. Preserve t
 3. Use a transpiler only for IL-level changes or call-site redirects.
 4. Check the return type and `this` type: if either is a struct, follow the struct-corruption rules above.
 5. Build with `dotnet build OrbQoLMod/OrbQoLMod.csproj`.
-6. Testing: agents must ONLY run headless checks, `-batchmode -nographics -logFile <path>`. Never launch the game in windowed mode. Windowed tests (for example UI/tooltip verification) have to be run by the user; ask them to test and report back.
+6. Testing: agents must ONLY run headless checks, `-batchmode -nographics -logFile <path>`. For gameplay/save changes, always test with a real save using `-testsave` (prefer `scripts/TestSave.ps1`) and wait for `[TestSave] READY` with `save-loaded=True`; confirm the real save files are unchanged and the temp save was written. Never launch the game in windowed mode. Windowed tests (for example UI/tooltip verification) have to be run by the user; ask them to test and report back.
 7. Remove temporary debug logging before finishing.
+8. Keep Harmony-bound types on `global::BigDouble`; use the per-file BE alias for the math and layer-aware skips.

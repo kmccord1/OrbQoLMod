@@ -1,132 +1,103 @@
 using System;
+using System.Globalization;
 using HarmonyLib;
 
 namespace OrbQoLMod.Patches
 {
+    using BigDouble = BreakEternity.BigDouble;
+
     // clean up number formatting
-    [HarmonyPatch(typeof(Utils), "BeautifyNumber", [typeof(BigDouble), typeof(bool), typeof(BigDouble)])]
+    [HarmonyPatch(typeof(Utils), "BeautifyNumber", [typeof(global::BigDouble), typeof(bool), typeof(global::BigDouble)])]
     public static class Utils_BeautifyNumber
     {
         [HarmonyPrefix]
-        public static bool Prefix(ref BigDouble number, ref bool space, ref BigDouble accuracy, ref string __result)
+        public static bool Prefix(ref global::BigDouble number, ref bool space, ref global::BigDouble accuracy, ref string __result)
         {
-            __result = BigDoubleBridge.ToNew(number).ToString();
-            return false;
-            double mantissa = number.Mantissa;
-            if (double.IsNaN(mantissa))
+            BigDouble value = BigDoubleBridge.ToNew(number);
+            if (BigDouble.IsNaN(value))
             {
                 __result = "NaN";
                 return false;
             }
-            if (double.IsPositiveInfinity(mantissa))
+            if (BigDouble.IsInfinity(value))
             {
-                __result = "Infinity";
+                __result = value.sign < 0 ? "-Infinity" : "Infinity";
                 return false;
             }
-            if (double.IsNegativeInfinity(mantissa))
+            if (value == 0)
             {
-                __result = "-Infinity";
+                __result = "0";
                 return false;
             }
-            if (number.Exponent == 9223372036854775807L)
+            if (value < 0)
             {
-                if (mantissa >= 0.0)
-                {
-                    __result = "Infinity";
-                    return false;
-                }
-                __result = "-Infinity";
+                __result = "-" + Utils.BeautifyNumber(-number, space, accuracy);
                 return false;
             }
-            else
+            if (accuracy != 0 && number > accuracy && number < accuracy + 0.1
+                && Utils.HasDecimals(number.ToDouble() * 100.0))
             {
-                if (number.Exponent == -9223372036854775808L)
-                {
-                    __result = "e-Infinity";
-                    return false;
-                }
-                if (mantissa == 0.0)
-                {
-                    __result = "0";
-                    return false;
-                }
-                if (mantissa < 0.0)
-                {
-                    __result = "-" + Utils.BeautifyNumber(-number, space, accuracy);
-                    return false;
-                }
-                if (accuracy != 0 && number > accuracy && number < accuracy + 0.1 && Utils.HasDecimals(number.ToDouble() * 100.0))
-                {
-                    __result = Utils.ToDecimalPlace(number.ToDouble(), 3);
-                    return false;
-                }
-                __result = Utils.BeautifyNumberSwitch(number, space);
+                __result = Utils.ToDecimalPlace(number.ToDouble(), 3);
                 return false;
             }
+
+            string option = SettingsManager.GetNumberDisplayOption();
+            if (option == "Named" || option == "Scientific")
+            {
+                __result = Utils_Helpers.FormatBigDouble(value, space, option == "Scientific");
+                return false;
+            }
+
+            __result = Utils.BeautifyNumberSwitch(number, space);
+            return false;
         }
     }
     // clean up number formatting
-    [HarmonyPatch(typeof(Utils), "BeautifyNumberNamed", [typeof(BigDouble), typeof(bool)])]
+    [HarmonyPatch(typeof(Utils), "BeautifyNumberNamed", [typeof(global::BigDouble), typeof(bool)])]
     public static class Utils_BeautifyNumberNamed
     {
         [HarmonyPrefix]
-        public static bool Prefix(ref BigDouble number, ref bool space, ref string __result)
+        public static bool Prefix(ref global::BigDouble number, ref bool space, ref string __result)
         {
-            if (number < 0)
+            BigDouble value = BigDoubleBridge.ToNew(number);
+            if (BigDouble.IsNaN(value))
             {
-                __result = "-" + Utils.BeautifyNumberNamed(BigDoubleExtensions.Abs(number), space);
+                __result = "NaN";
                 return false;
             }
-            if (number < 1000 && number >= 0.1)
+            if (BigDouble.IsInfinity(value))
             {
-                __result = Utils.BeautifyNumberSimplify(number);
+                __result = value.sign < 0 ? "-Infinity" : "Infinity";
                 return false;
             }
-            long exponent = number.Exponent;
-            if (number < 0.1)
+            if (value == 0)
             {
-                long num = Math.Abs(exponent);
-                if (num >= 1000L)
-                {
-                    __result = "e-" + Utils.BeautifyNumberNamed((BigDouble)num, space);
-                    return false;
-                }
-                __result = number.Mantissa.ToString("F2") + "e" + exponent.ToString();
+                __result = "0";
                 return false;
             }
-            else
+            if (value < 0)
             {
-                long num2 = exponent / 3L - 1L;
-                if (num2 >= 0L && num2 < (long)Utils.NumberCategories.Count)
-                {
-                    string item = Utils.BeautifyNumberThirds(number).Item1;
-                    string str = Utils.NumberCategories[(int)num2];
-                    __result = item + (space ? "<space=0.1em>" : "") + str;
-                    return false;
-                }
-                if (exponent >= 1000L)
-                {
-                    __result = "e" + Utils.BeautifyNumberNamed((BigDouble)exponent, space);
-                    return false;
-                }
-                __result = number.Mantissa.ToString("F2") + "e" + exponent.ToString();
+                __result = "-" + Utils.BeautifyNumberNamed(-number, space);
                 return false;
             }
+
+            __result = Utils_Helpers.FormatBigDouble(value, space, false);
+            return false;
         }
     }
     // clean up number formatting
-    [HarmonyPatch(typeof(Utils), "BeautifyNumberScientific", [typeof(BigDouble), typeof(bool)])]
+    [HarmonyPatch(typeof(Utils), "BeautifyNumberScientific", [typeof(global::BigDouble), typeof(bool)])]
     public static class Utils_BeautifyNumberScientific
     {
         [HarmonyPrefix]
-        public static bool Prefix(ref BigDouble number, ref bool space, ref string __result)
+        public static bool Prefix(ref global::BigDouble number, ref bool space, ref string __result)
         {
             if (number < 0)
             {
                 __result = "-" + Utils.BeautifyNumberScientific(BigDoubleExtensions.Abs(number), space);
                 return false;
             }
-            if (number < 1000 && number >= 0.1)
+            if (number < 1000 && number >= 0.001)
             {
                 __result = Utils.BeautifyNumberSimplify(number);
                 return false;
@@ -165,6 +136,279 @@ namespace OrbQoLMod.Patches
     }
     public static class Utils_Helpers
     {
+        private static readonly string[] NamedCategories =
+        [
+            "K", "M", "B", "T", "Qa", "Qt", "Sx", "Sp", "Oc", "No", "Dc"
+        ];
+
+        private const double NamedLogLimit = 36.0;
+        private const double FThreshold = 5.0;
+
+        public static string FormatBigDouble(BigDouble value, bool space, bool scientific)
+        {
+            if (BigDouble.IsNaN(value))
+            {
+                return "NaN";
+            }
+            if (BigDouble.IsInfinity(value))
+            {
+                return value.sign < 0 ? "-Infinity" : "Infinity";
+            }
+            if (value == 0)
+            {
+                return "0";
+            }
+            if (value < 0)
+            {
+                return "-" + FormatBigDouble(-value, space, scientific);
+            }
+
+            if (value < 0.001)
+            {
+                return FormatTiny(value, space, scientific);
+            }
+            if (value < 1000)
+            {
+                return Simplify(value);
+            }
+
+            if (!scientific && value < 1e36)
+            {
+                string named = FormatNamed(Math.Log10(value.toDouble()), space);
+                if (named != null)
+                {
+                    return named;
+                }
+            }
+
+            if (value.layer >= 2)
+            {
+                double height = ApproxSlog(value);
+                if (height >= FThreshold)
+                {
+                    return FormatF(height, space, scientific);
+                }
+                return "e" + FormatBigDouble(value.log10(), space, scientific);
+            }
+
+            double log = value.layer == 0 ? Math.Log10(value.mag) : value.mag;
+            double layerHeight = ApproxSlog(value);
+            if (layerHeight >= FThreshold)
+            {
+                return FormatF(layerHeight, space, scientific);
+            }
+            return FormatLayer1(log, space, scientific);
+        }
+
+        private static string FormatLayer1(double log, bool space, bool scientific)
+        {
+            double exponent = Math.Floor(log);
+            double mantissa = Math.Pow(10, log - exponent);
+
+            if (!scientific)
+            {
+                string named = FormatNamed(log, space);
+                if (named != null)
+                {
+                    return named;
+                }
+
+                if (exponent < 1000)
+                {
+                    string prefix = IsOne(mantissa) ? "" : FormatMantissa(mantissa);
+                    return prefix + "e" + FormatCompactDouble(exponent);
+                }
+                return "e" + FormatNamedBase(exponent, space);
+            }
+
+            if (exponent < 1000)
+            {
+                string mantissaText = IsOne(mantissa) ? "" : FormatMantissa(mantissa);
+                return mantissaText + "e" + FormatCompactDouble(exponent);
+            }
+            return "e" + FormatScientificBase(exponent);
+        }
+
+        private static string FormatNamed(double log, bool space)
+        {
+            int exponent = (int)Math.Floor(log);
+            if (exponent < 3 || exponent > 35)
+            {
+                return null;
+            }
+
+            int group = exponent / 3;
+            int index = group - 1;
+            if (index < 0 || index >= NamedCategories.Length)
+            {
+                return null;
+            }
+
+            double mantissa = Math.Pow(10, log - exponent);
+            double display = mantissa * Math.Pow(10, exponent - group * 3);
+            return FormatMantissa(display) + (space ? Utils.SmallSpace : "") + NamedCategories[index];
+        }
+
+        private static string FormatNamedBase(double value, bool space)
+        {
+            if (value < 1000)
+            {
+                return FormatCompactDouble(value);
+            }
+            if (value < 1e36)
+            {
+                string named = FormatNamed(Math.Log10(value), space);
+                if (named != null)
+                {
+                    return named;
+                }
+            }
+            return "e" + FormatNamedBase(Math.Log10(value), space);
+        }
+
+        private static string FormatScientificBase(double value)
+        {
+            if (value < 1000)
+            {
+                return FormatCompactDouble(value);
+            }
+
+            double log = Math.Log10(value);
+            int exponent = (int)Math.Floor(log);
+            double mantissa = Math.Pow(10, log - exponent);
+            string mantissaText = FormatMantissa(mantissa);
+
+            if (exponent < 1000)
+            {
+                return mantissaText + "e" + exponent.ToString(CultureInfo.InvariantCulture);
+            }
+            return mantissaText + "e" + FormatScientificBase(exponent);
+        }
+
+        private static string FormatF(double height, bool space, bool scientific)
+        {
+            double abs = Math.Abs(height);
+            bool negative = height < 0;
+
+            if (abs < 1000)
+            {
+                double top = Math.Floor(abs * 100.0) / 100.0;
+                string topText = FormatCompactDouble(top);
+                if (negative)
+                {
+                    return "F-" + topText;
+                }
+
+                double bottom = Math.Pow(10, abs - Math.Floor(abs));
+                return FormatCompactDouble(bottom) + "F" + topText;
+            }
+
+            string layerText = scientific || abs >= 1e36
+                ? FormatScientificBase(abs)
+                : FormatNamedBase(abs, space);
+            return (negative ? "F-" : "F") + layerText;
+        }
+
+        private static string FormatTiny(BigDouble value, bool space, bool scientific)
+        {
+            double height = ApproxSlog(value);
+            if (height <= -FThreshold)
+            {
+                return FormatF(height, space, scientific);
+            }
+
+            BigDouble exponent = -value.log10();
+            return "e-" + FormatBigDouble(exponent, space, scientific);
+        }
+
+        private static double ApproxSlog(BigDouble value)
+        {
+            if (value < 1)
+            {
+                BigDouble reciprocal = BigDouble.One / value;
+                if (BigDouble.IsInfinity(reciprocal))
+                {
+                    return double.NegativeInfinity;
+                }
+                return -ApproxSlog(reciprocal);
+            }
+
+            if (value.layer <= 0)
+            {
+                return SlogSmall(value.toDouble());
+            }
+            return value.layer + SlogSmall(value.mag);
+        }
+
+        private static double SlogSmall(double value)
+        {
+            if (value <= 0)
+            {
+                return double.NaN;
+            }
+            if (value <= 1)
+            {
+                return value;
+            }
+
+            double result = 0;
+            for (int i = 0; i < 64 && value > 1; i++)
+            {
+                value = Math.Log10(value);
+                result += 1;
+            }
+            return result + (value - 1);
+        }
+
+        private static string Simplify(BigDouble value)
+        {
+            double number = value.toDouble();
+            if (number == Math.Floor(number))
+            {
+                return ((long)number).ToString(CultureInfo.InvariantCulture);
+            }
+            if (number < 1)
+            {
+                return number.ToString("0.###", CultureInfo.InvariantCulture);
+            }
+            if (number < 10)
+            {
+                return number.ToString("0.##", CultureInfo.InvariantCulture);
+            }
+            if (number < 100)
+            {
+                return number.ToString("0.#", CultureInfo.InvariantCulture);
+            }
+            return number.ToString("0", CultureInfo.InvariantCulture);
+        }
+
+        private static string FormatMantissa(double value)
+        {
+            if (value < 10)
+            {
+                return value.ToString("0.##", CultureInfo.InvariantCulture);
+            }
+            if (value < 100)
+            {
+                return value.ToString("0.#", CultureInfo.InvariantCulture);
+            }
+            return value.ToString("0", CultureInfo.InvariantCulture);
+        }
+
+        private static string FormatCompactDouble(double value)
+        {
+            if (Math.Abs(value - Math.Round(value)) < 1e-9)
+            {
+                return ((long)Math.Round(value)).ToString(CultureInfo.InvariantCulture);
+            }
+            return value.ToString("0.##", CultureInfo.InvariantCulture);
+        }
+
+        private static bool IsOne(double value)
+        {
+            return Math.Abs(value - 1.0) < 1e-9;
+        }
+
         public static readonly string[] TensRoman =
     [
         "",
