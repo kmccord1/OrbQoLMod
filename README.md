@@ -1,17 +1,18 @@
 # OrbQoLMod
 
-A BepInEx 5 plugin for [Orb of Creation](https://store.steampowered.com/app/1910680/Orb_of_Creation/) that fixes late-game slowdowns, removes several progression caps, and cleans up the UI.
+A BepInEx 5 plugin for [Orb of Creation](https://store.steampowered.com/app/1910680/Orb_of_Creation/) that switches the game's number library from BreakInfinity to BreakEternity, fixes late-game slowdowns, removes several progression caps, and cleans up the UI.
 
-The mod is applied at runtime with HarmonyX. It does not replace any game files, and the plugin DLL is the only file you need to install.
+The mod runs alongside the game without replacing any game files. The plugin DLL is the only file you need to install.
 
 ## What it does
 
-### Performance and large-number support
+### Numbers and performance
 
-- **BigDouble replacement** - swaps the game's number type for a 16-byte BreakEternity-style implementation with a much larger exponent range, an LRU cache, and faster arithmetic. Existing saves and asset values are converted on read.
-- **Bulk resource level-ups** - `ResourceSO.CheckIfLeveledUp` uses an analytic cost model instead of looping one level at a time, so dumping huge amounts of resources no longer stalls the game.
-- **Mastery XP** - `ExperienceContainer.GetGainedLevelsList` computes gained levels directly instead of iterating for every level, keeping mastery gains fast even at extreme XP values.
-- **Rating calculations** - trigger counts and trigger chances are computed in O(1) rather than looping, and the x100 trigger hardcap is removed.
+- **Much larger numbers** - switches the game from BreakInfinity to BreakEternity and raises the maximum value from `e9.22 Quintillion` to `F1.79e308` (`10^^1.79e308`). Existing saves and base-game values are converted automatically, while new saves use the extended format.
+- **Huge resource level-ups** - dumping enormous amounts of resources no longer stalls the game or freezes level-ups.
+- **Extreme resource calculations** - resource gains, Eulers, interest, loss, and decay no longer snap to zero or produce invalid values at extreme magnitudes.
+- **Mastery and artifact levels** - mastery and artifact levels can now grow far beyond the old limits and save correctly.
+- **Rating calculations** - trigger counts and trigger chances are calculated instantly instead of looping, and the x100 trigger cap is removed.
 - **Level All Spells** - the "level all" button now processes spells for up to 250 ms per click instead of freezing or crashing on large spell lists.
 
 ### Progression tweaks
@@ -23,7 +24,8 @@ The mod is applied at runtime with HarmonyX. It does not replace any game files,
 
 ### UI
 
-- Cleaner `BigDouble` formatting, including `NaN`/`Infinity` handling and unbounded scientific notation.
+- **Number display** - uses named suffixes (`K`, `M`, ... `Dc`), stacked `e` notation after those, and `F` notation for the largest values. Scientific mode follows the same rules, and tiny values use matching negative forms. The display is no longer capped, and unclear values like `7.75e181234` are cleaned up to `e181K`.
+- Broken values display as `NaN` or `Infinity` instead of breaking the UI.
 - Roman numerals are no longer limited to a fixed range.
 - Rating tooltips show the first nine trigger chances plus the next threshold, along with the rating or penalty needed to unlock it.
 - The main menu version text is suffixed with `+ OrbQoLMod` when the plugin is loaded.
@@ -56,26 +58,4 @@ Replace the existing `BepInEx\plugins\OrbQoLMod.dll` with the new build. No conf
 
 Delete `BepInEx\plugins\OrbQoLMod.dll`. BepInEx itself can stay installed.
 
-> **Save note:** The mod writes numbers in an extended string format. Back up your save before installing. Saves created or re-saved with the mod loaded may not be readable by an unmodded game.
-
-## Building from source
-
-Requirements: .NET SDK and the Steam version of the game installed at the default path.
-
-```powershell
-dotnet build OrbQoLMod/OrbQoLMod.csproj -c Release
-```
-
-The project references the game assemblies from `C:\Program Files (x86)\Steam\steamapps\common\Orb of Creation`; update the `HintPath` entries in `OrbQoLMod/OrbQoLMod.csproj` if your install is elsewhere. A successful build copies `OrbQoLMod.dll` into the game's `BepInEx\plugins\` folder automatically. `OoC Assets/` is not required for the build.
-
-## Reference assets
-
-`OoC Assets/` is **not included in this repository**. It contains optional, read-only reference data extracted from the game and is not required to build or run the mod. If you want it locally, you must supply your own copy; it is excluded by `.gitignore` and will not be committed.
-
-## Project layout
-
-- `OrbQoLMod/Plugin.cs` - BepInEx entry point.
-- `OrbQoLMod/Patches/` - one file per patched game type or feature.
-- `OrbQoLMod/Patches/BigDouble.cs` - the replacement number type, forwarders, and serialization patches.
-- `OoC Assets/` - optional, user-supplied reference data; not included in the repository.
-- `AGENTS.md` - notes on the patch architecture and the HarmonyX struct-return rules used by this project.
+> **Save note:** The mod writes numbers in an extended format. Back up your save before installing. Saves created or re-saved with the mod loaded may not be readable by an unmodded game.
