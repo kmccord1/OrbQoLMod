@@ -42,13 +42,7 @@ namespace OrbQoLMod.Patches
             }
 
             string option = SettingsManager.GetNumberDisplayOption();
-            if (option == "Named" || option == "Scientific")
-            {
-                __result = Utils_Helpers.FormatBigDouble(value, space, option == "Scientific");
-                return false;
-            }
-
-            __result = Utils.BeautifyNumberSwitch(number, space);
+            __result = Utils_Helpers.FormatBigDouble(value, space, option == "Scientific");
             return false;
         }
     }
