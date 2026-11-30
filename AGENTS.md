@@ -225,5 +225,5 @@ The BigDouble redirects in `Patches/BigDouble.cs` follow these rules. Preserve t
 3. Use a transpiler only for IL-level changes or call-site redirects.
 4. Check the return type and `this` type: if either is a struct, follow the struct-corruption rules above.
 5. Build with `dotnet build OrbQoLMod/OrbQoLMod.csproj`.
-6. Test in the live game. For headless checks, `-batchmode -nographics -logFile <path>` works; normal windowed runs are useful for UI/tooltip verification.
+6. Testing: agents must ONLY run headless checks, `-batchmode -nographics -logFile <path>`. Never launch the game in windowed mode. Windowed tests (for example UI/tooltip verification) have to be run by the user; ask them to test and report back.
 7. Remove temporary debug logging before finishing.
