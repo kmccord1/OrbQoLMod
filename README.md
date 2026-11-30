@@ -63,10 +63,10 @@ Delete `BepInEx\plugins\OrbQoLMod.dll`. BepInEx itself can stay installed.
 Requirements: .NET SDK and the Steam version of the game installed at the default path.
 
 ```powershell
-dotnet build OrbQOLMod/OrbQoLMod.csproj -c Release
+dotnet build OrbQoLMod/OrbQoLMod.csproj -c Release
 ```
 
-The project references the game assemblies from `C:\Program Files (x86)\Steam\steamapps\common\Orb of Creation`; update the `HintPath` entries in `OrbQOLMod/OrbQoLMod.csproj` if your install is elsewhere. A successful build copies `OrbQoLMod.dll` into the game's `BepInEx\plugins\` folder automatically. `OoC Assets/` is not required for the build.
+The project references the game assemblies from `C:\Program Files (x86)\Steam\steamapps\common\Orb of Creation`; update the `HintPath` entries in `OrbQoLMod/OrbQoLMod.csproj` if your install is elsewhere. A successful build copies `OrbQoLMod.dll` into the game's `BepInEx\plugins\` folder automatically. `OoC Assets/` is not required for the build.
 
 ## Reference assets
 
@@ -74,8 +74,8 @@ The project references the game assemblies from `C:\Program Files (x86)\Steam\st
 
 ## Project layout
 
-- `OrbQOLMod/Plugin.cs` - BepInEx entry point.
-- `OrbQOLMod/Patches/` - one file per patched game type or feature.
-- `OrbQOLMod/Patches/BigDouble.cs` - the replacement number type, forwarders, and serialization patches.
+- `OrbQoLMod/Plugin.cs` - BepInEx entry point.
+- `OrbQoLMod/Patches/` - one file per patched game type or feature.
+- `OrbQoLMod/Patches/BigDouble.cs` - the replacement number type, forwarders, and serialization patches.
 - `OoC Assets/` - optional, user-supplied reference data; not included in the repository.
 - `AGENTS.md` - notes on the patch architecture and the HarmonyX struct-return rules used by this project.
