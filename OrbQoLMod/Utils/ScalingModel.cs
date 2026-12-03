@@ -1,0 +1,1689 @@
+﻿using System;
+using System.Collections.Generic;
+using System.Linq;
+using System.Text;
+using OrbQoLMod.Patches;
+using UnityEngine;
+
+namespace OrbQoLMod.CostModels
+{
+    using BigDouble = BreakEternity.BigDouble;
+
+    internal enum ScalingModelKind
+    {
+        Unknown,
+        Constant,
+        Linear,
+        Geometric,
+        LinearGeometric,
+        GeometricReduction,
+        ExponentialQuadratic,
+        ExponentialQuadraticReduction,
+        Quadratic
+    }
+
+    /// <summary>
+    /// Exact per-level cost model for one confirmed modifier/exponent stack.
+    /// Costs are expressed in the same units the game uses: the raw value returned
+    /// by ValueModifierList.MultiplyScalar(level).Adjust(base), optionally rounded
+    /// by the container's custom cost function.
+    /// </summary>
+    internal sealed class ScalingModel
+    {
+        private const int DirectSumLimit = 512;
+        private const int SearchIterationLimit = 256;
+        private static readonly HashSet<string> LoggedUnknown = new();
+        [ThreadStatic] private static bool SuppressUnknownLog;
+
+        private readonly ScalingModelKind kind;
+        private readonly BigDouble baseCost;
+        private readonly BigDouble ratio;
+        private readonly BigDouble slope;
+        private readonly BigDouble quadratic;
+        private readonly BigDouble exponent;
+        private readonly BigDouble reduction;
+        private readonly BigDouble roundTo;
+        private readonly string name;
+
+        private ScalingModel(
+            ScalingModelKind kind,
+            BigDouble baseCost,
+            BigDouble ratio,
+            BigDouble slope,
+            BigDouble quadratic,
+            BigDouble exponent,
+            BigDouble reduction,
+            BigDouble roundTo,
+            string name)
+        {
+            this.kind = kind;
+            this.baseCost = baseCost;
+            this.ratio = ratio;
+            this.slope = slope;
+            this.quadratic = quadratic;
+            this.exponent = exponent;
+            this.reduction = reduction;
+            this.roundTo = roundTo;
+            this.name = name;
+        }
+
+        public bool IsKnown => kind != ScalingModelKind.Unknown;
+
+        public string Name => name;
+
+        internal static ScalingModel CreateConstant(BigDouble baseCost, string label)
+        {
+            return new ScalingModel(
+                ScalingModelKind.Constant, baseCost,
+                BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero,
+                label);
+        }
+
+        internal static ScalingModel TryCreateForTests(
+            ValueModifierList list, BigDouble baseCost, BigDouble roundTo, string context, bool logUnknown = true)
+        {
+            bool previous = SuppressUnknownLog;
+            SuppressUnknownLog = !logUnknown;
+            try
+            {
+                return TryCreate(list, baseCost, roundTo, context);
+            }
+            finally
+            {
+                SuppressUnknownLog = previous;
+            }
+        }
+
+        public static ScalingModel TryCreateForResource(ResourceSO resource, BigDouble currentMaxQuantity, string context)
+        {
+            if (resource == null)
+            {
+                return null;
+            }
+
+            ValueModifierList list = resource.maxQuantityLevelMods?.GetValue();
+            if (list == null || list.modifiers == null || list.modifiers.Count == 0)
+            {
+                return new ScalingModel(
+                    ScalingModelKind.Constant, currentMaxQuantity,
+                    BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero,
+                    "Resource constant");
+            }
+
+            BigDouble baseValue = GetResourceBaseWithoutLevelMods(resource, list);
+            if (!(baseValue > 0) || BigDouble.IsNaN(baseValue))
+            {
+                LogUnknown(context, list, BigDouble.Zero, "invalid maxQuantity base");
+                return null;
+            }
+
+            ScalingModel model = TryCreate(list, baseValue, BigDouble.Zero, context);
+            if (model == null)
+            {
+                return null;
+            }
+
+            if (!Validate(model, list, baseValue))
+            {
+                LogUnknown(context, list, BigDouble.Zero, "model validation failed");
+                return null;
+            }
+
+            BigDouble currentLevel = ResourceSO_Helpers.GetAppliedLevels(resource);
+            if (!ApproximatelyEqual(model.RawCostAt(currentLevel), currentMaxQuantity))
+            {
+                LogUnknown(
+                    context, list, BigDouble.Zero,
+                    $"base check failed currentLevel={currentLevel} model={model.RawCostAt(currentLevel)} actual={currentMaxQuantity}");
+                return null;
+            }
+
+            return model;
+        }
+
+        public static ScalingModel TryCreateForContainer(ExperienceContainer container, string context)
+        {
+            if (container == null)
+            {
+                return null;
+            }
+
+            ValueModifierList list;
+            if (container.listMode)
+            {
+                list = container.requiredXpPerLevelList?.MultiplyScalarModOnly(container.perLevelScaling);
+            }
+            else
+            {
+                list = new ValueModifierList(container.requiredXpPerLevel.MultiplyScalar(container.perLevelScaling));
+            }
+
+            if (list == null || list.modifiers == null || list.modifiers.Count == 0)
+            {
+                LogUnknown(context, list, BigDouble.Zero, "empty cost list");
+                return null;
+            }
+
+            if (!TryDetectRoundTo(container.modifyReqFunc, out BigDouble roundTo))
+            {
+                LogUnknown(context, list, BigDouble.Zero, "unsupported modifyReqFunc");
+                return null;
+            }
+
+            BigDouble baseValue = container.requiredXpBase;
+            if (!(baseValue > 0) || BigDouble.IsNaN(baseValue))
+            {
+                LogUnknown(context, list, roundTo, "invalid requiredXpBase");
+                return null;
+            }
+
+            ScalingModel model = TryCreate(list, baseValue, roundTo, context);
+            if (model == null)
+            {
+                return null;
+            }
+
+            if (!Validate(model, list, baseValue))
+            {
+                LogUnknown(context, list, roundTo, "model validation failed");
+                return null;
+            }
+
+            return model;
+        }
+
+        internal static BigDouble GetResourceBaseWithoutLevelMods(ResourceSO resource, ValueModifierList levelList)
+        {
+            ValueModifierRecord record = resource.maxQuantity;
+            if (record == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            HashSet<Guid> levelGuids = new();
+            foreach (ValueModifier modifier in levelList.modifiers)
+            {
+                levelGuids.Add(modifier.GetGuid());
+            }
+
+            ValueModifierRecord clone = new(record.baseValue);
+            foreach ((ValueModifier modifier, ModifierRecord.ModifierType type) in record.GetAllModifiersTyped())
+            {
+                if (levelGuids.Contains(modifier.GetGuid()))
+                {
+                    continue;
+                }
+                clone.Add(modifier, type);
+            }
+
+            return clone.GetValue();
+        }
+
+        private static bool TryDetectRoundTo(Func<global::BigDouble, global::BigDouble> modifyReqFunc, out BigDouble roundTo)
+        {
+            roundTo = BigDouble.Zero;
+            if (modifyReqFunc == null)
+            {
+                return true;
+            }
+
+            double[] samples = { 0, 1, 49, 50, 51, 99, 100, 12345, 1_000_037 };
+            foreach (double sample in samples)
+            {
+                BigDouble expected = BigDouble.Floor(((BigDouble)sample) / 50) * 50;
+                BigDouble actual;
+                try
+                {
+                    actual = BigDoubleBridge.ToNew(modifyReqFunc(BigDoubleBridge.ToOld((BigDouble)sample)));
+                }
+                catch
+                {
+                    return false;
+                }
+
+                if (!ApproximatelyEqual(expected, actual))
+                {
+                    return false;
+                }
+            }
+
+            roundTo = 50;
+            return true;
+        }
+
+        private static ScalingModel TryCreate(
+            ValueModifierList list, BigDouble baseValue, BigDouble roundTo, string context)
+        {
+            if (!TryGetSingleOrderStack(list, out Dictionary<ValueModifier.ValueModifierType, BigDouble> mods,
+                    out Dictionary<ValueModifier.ValueModifierType, BigDouble> exps, out string reason))
+            {
+                LogUnknown(context, list, roundTo, reason);
+                return null;
+            }
+
+            BigDouble raw = GetMod(mods, ValueModifier.ValueModifierType.Raw);
+            BigDouble diminishing = GetMod(mods, ValueModifier.ValueModifierType.MultiDiminishing);
+            BigDouble stacking = GetMod(mods, ValueModifier.ValueModifierType.MultiStacking);
+            BigDouble reduction = GetMod(mods, ValueModifier.ValueModifierType.Reduction);
+            BigDouble baseExponent = GetMod(mods, ValueModifier.ValueModifierType.Exponent);
+            BigDouble exponent = GetMod(exps, ValueModifier.ValueModifierType.MultiDiminishing);
+            int modCount = CountNonZero(mods);
+            int expCount = CountNonZero(exps);
+
+            ScalingModelKind kind;
+            string name;
+
+            if (modCount == 0 && expCount == 0)
+            {
+                return new ScalingModel(
+                    ScalingModelKind.Constant, baseValue,
+                    BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, roundTo,
+                    "Constant");
+            }
+
+            if (modCount == 1 && expCount == 0
+                && mods.ContainsKey(ValueModifier.ValueModifierType.Raw))
+            {
+                kind = ScalingModelKind.Linear;
+                name = $"Linear raw={raw}";
+                return new ScalingModel(
+                    kind, baseValue, BigDouble.Zero, raw, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, roundTo, name);
+            }
+
+            if (modCount == 1 && expCount == 0
+                && mods.ContainsKey(ValueModifier.ValueModifierType.MultiStacking))
+            {
+                if (!(stacking > 1))
+                {
+                    LogUnknown(context, list, roundTo, "geometric ratio <= 1");
+                    return null;
+                }
+                kind = ScalingModelKind.Geometric;
+                name = $"Geometric x{stacking}";
+                return new ScalingModel(
+                    kind, baseValue, stacking, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, roundTo, name);
+            }
+
+            if (modCount == 1 && expCount == 0
+                && mods.ContainsKey(ValueModifier.ValueModifierType.MultiDiminishing))
+            {
+                kind = ScalingModelKind.Quadratic;
+                name = $"Linear multiply +{diminishing}";
+                return new ScalingModel(
+                    kind, baseValue, BigDouble.Zero, diminishing, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, roundTo, name);
+            }
+
+            if (modCount == 2 && expCount == 0
+                && mods.ContainsKey(ValueModifier.ValueModifierType.MultiDiminishing)
+                && mods.ContainsKey(ValueModifier.ValueModifierType.MultiStacking))
+            {
+                if (!(stacking > 1))
+                {
+                    LogUnknown(context, list, roundTo, "geometric ratio <= 1");
+                    return null;
+                }
+                kind = ScalingModelKind.LinearGeometric;
+                name = $"Linear+geometric +{diminishing} x{stacking}";
+                return new ScalingModel(
+                    kind, baseValue, stacking, diminishing, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, roundTo, name);
+            }
+
+            if (modCount == 2 && expCount == 0
+                && mods.ContainsKey(ValueModifier.ValueModifierType.MultiStacking)
+                && mods.ContainsKey(ValueModifier.ValueModifierType.Reduction))
+            {
+                if (!(stacking > 2))
+                {
+                    LogUnknown(context, list, roundTo, "geometric reduction ratio must be > 2");
+                    return null;
+                }
+                kind = ScalingModelKind.GeometricReduction;
+                name = $"Geometric+reduction x{stacking} /(1+{reduction}L)";
+                return new ScalingModel(
+                    kind, baseValue, stacking, BigDouble.Zero, BigDouble.Zero, BigDouble.Zero, reduction, roundTo, name);
+            }
+
+            if (modCount == 1 && expCount == 1
+                && mods.ContainsKey(ValueModifier.ValueModifierType.MultiStacking)
+                && exps.ContainsKey(ValueModifier.ValueModifierType.MultiDiminishing))
+            {
+                if (!(stacking > 1) || exponent == 0)
+                {
+                    LogUnknown(context, list, roundTo, "invalid exponent stack");
+                    return null;
+                }
+                kind = ScalingModelKind.ExponentialQuadratic;
+                name = $"Exponential-quadratic x{stacking} exp+{exponent}";
+                return new ScalingModel(
+                    kind, baseValue, stacking, BigDouble.Zero, BigDouble.Zero, exponent, BigDouble.Zero, roundTo, name);
+            }
+
+            if (modCount == 2 && expCount == 1
+                && mods.ContainsKey(ValueModifier.ValueModifierType.MultiStacking)
+                && mods.ContainsKey(ValueModifier.ValueModifierType.Reduction)
+                && exps.ContainsKey(ValueModifier.ValueModifierType.MultiDiminishing))
+            {
+                if (!(stacking > 2) || exponent == 0)
+                {
+                    LogUnknown(context, list, roundTo, "invalid exponent/reduction stack");
+                    return null;
+                }
+                kind = ScalingModelKind.ExponentialQuadraticReduction;
+                name = $"Exponential-quadratic-reduction x{stacking} exp+{exponent} /(1+{reduction}L)";
+                return new ScalingModel(
+                    kind, baseValue, stacking, BigDouble.Zero, BigDouble.Zero, exponent, reduction, roundTo, name);
+            }
+
+            if (modCount == 1 && expCount == 1
+                && mods.ContainsKey(ValueModifier.ValueModifierType.MultiDiminishing)
+                && exps.ContainsKey(ValueModifier.ValueModifierType.MultiDiminishing))
+            {
+                if (!(diminishing > 0) || exponent <= 0)
+                {
+                    LogUnknown(context, list, roundTo, "invalid quadratic stack");
+                    return null;
+                }
+                kind = ScalingModelKind.Quadratic;
+                BigDouble quadratic = diminishing * exponent;
+                name = $"Quadratic +{diminishing}L^2*{exponent}";
+                return new ScalingModel(
+                    kind, baseValue, BigDouble.Zero, diminishing, quadratic, exponent, BigDouble.Zero, roundTo, name);
+            }
+
+            LogUnknown(
+                context, list, roundTo,
+                $"unsupported stack mods={modCount} exps={expCount} baseMod={baseExponent}");
+            return null;
+        }
+
+        private static bool TryGetSingleOrderStack(
+            ValueModifierList list,
+            out Dictionary<ValueModifier.ValueModifierType, BigDouble> mods,
+            out Dictionary<ValueModifier.ValueModifierType, BigDouble> exps,
+            out string reason)
+        {
+            mods = new Dictionary<ValueModifier.ValueModifierType, BigDouble>();
+            exps = new Dictionary<ValueModifier.ValueModifierType, BigDouble>();
+            reason = null;
+
+            if (list == null)
+            {
+                reason = "null list";
+                return false;
+            }
+
+            foreach (ValueModifier modifier in list.modifiers)
+            {
+                if (modifier.order != 0)
+                {
+                    reason = "non-zero modifier order";
+                    return false;
+                }
+
+                if (modifier.IsEmpty())
+                {
+                    continue;
+                }
+
+                if (modifier.type == ValueModifier.ValueModifierType.MultiStacking)
+                {
+                    mods[modifier.type] = mods.TryGetValue(modifier.type, out BigDouble current)
+                        ? current * BigDoubleBridge.ToNew(modifier.GetRealAdjust())
+                        : BigDoubleBridge.ToNew(modifier.GetRealAdjust());
+                }
+                else if (modifier.type == ValueModifier.ValueModifierType.Exponent)
+                {
+                    mods[modifier.type] = mods.TryGetValue(modifier.type, out BigDouble current)
+                        ? current * BigDoubleBridge.ToNew(modifier.GetRealAdjust())
+                        : BigDoubleBridge.ToNew(modifier.GetRealAdjust());
+                }
+                else
+                {
+                    mods[modifier.type] = mods.TryGetValue(modifier.type, out BigDouble current)
+                        ? current + BigDoubleBridge.ToNew(modifier.GetRealAdjust())
+                        : BigDoubleBridge.ToNew(modifier.GetRealAdjust());
+                }
+            }
+
+            foreach (ValueModifier exponent in list.exponents)
+            {
+                if (exponent.order != 0)
+                {
+                    reason = "non-zero exponent order";
+                    return false;
+                }
+
+                if (exponent.IsEmpty())
+                {
+                    continue;
+                }
+
+                if (exponent.type != ValueModifier.ValueModifierType.MultiDiminishing)
+                {
+                    reason = $"unsupported exponent type {exponent.type}";
+                    return false;
+                }
+
+                exps[exponent.type] = exps.TryGetValue(exponent.type, out BigDouble current)
+                    ? current + BigDoubleBridge.ToNew(exponent.GetRealAdjust())
+                    : BigDoubleBridge.ToNew(exponent.GetRealAdjust());
+            }
+
+            return true;
+        }
+
+        private static BigDouble GetMod(
+            Dictionary<ValueModifier.ValueModifierType, BigDouble> mods, ValueModifier.ValueModifierType type)
+        {
+            return mods.TryGetValue(type, out BigDouble value) ? value : BigDouble.Zero;
+        }
+
+        private static int CountNonZero(Dictionary<ValueModifier.ValueModifierType, BigDouble> mods)
+        {
+            return mods.Values.Count(value => value != 0);
+        }
+
+        public BigDouble CostAt(BigDouble level)
+        {
+            BigDouble cost;
+            if (level.layer >= 2)
+            {
+                cost = Pow10(Log10CostAt(level));
+            }
+            else
+            {
+                cost = RawCostAt(level);
+            }
+
+            if (roundTo > 0)
+            {
+                cost = BigDouble.Floor(cost / roundTo) * roundTo;
+            }
+            return SanitizeCost(cost);
+        }
+
+        private static BigDouble Log10(BigDouble value)
+        {
+            if (value <= 0 || BigDouble.IsNaN(value))
+            {
+                return BigDouble.Zero;
+            }
+            return value.log10();
+        }
+
+        private static BigDouble LogAdd(BigDouble left, BigDouble right)
+        {
+            if (BigDouble.IsNaN(left) || BigDouble.IsNaN(right))
+            {
+                return BigDouble.Zero;
+            }
+            if (BigDouble.IsInfinity(left) || BigDouble.IsInfinity(right))
+            {
+                return BigDouble.MaxValue;
+            }
+
+            BigDouble high = left > right ? left : right;
+            BigDouble low = left > right ? right : left;
+            if (low < high - 16)
+            {
+                return high;
+            }
+
+            BigDouble diff = low - high;
+            return high + (BigDouble.One + diff.pow10()).log10();
+        }
+
+        internal BigDouble Log10CostForTests(BigDouble level) => Log10CostAt(level);
+
+        internal BigDouble EstimateForTests(
+            BigDouble startLevel, BigDouble availableXp, BigDouble maxCount)
+            => EstimateCount(startLevel, availableXp, maxCount);
+
+        internal BigDouble Log10CumulativeForTests(BigDouble startLevel, BigDouble count)
+            => Log10CumulativeCost(startLevel, count);
+
+        private BigDouble Log10CostAt(BigDouble level)
+        {
+            if (level <= 0)
+            {
+                return Log10(RawCostAt(BigDouble.Zero));
+            }
+
+            BigDouble logBase = Log10(baseCost);
+            BigDouble logLevel = level.log10();
+
+            switch (kind)
+            {
+                case ScalingModelKind.Constant:
+                    return logBase;
+
+                case ScalingModelKind.Linear:
+                    return LogAdd(logBase, Log10(slope) + logLevel);
+
+                case ScalingModelKind.Geometric:
+                    return logBase + level * Log10(ratio);
+
+                case ScalingModelKind.LinearGeometric:
+                    return logBase + level * Log10(ratio)
+                        + LogAdd(BigDouble.Zero, Log10(slope) + logLevel);
+
+                case ScalingModelKind.GeometricReduction:
+                    return logBase + level * Log10(ratio)
+                        - LogAdd(BigDouble.Zero, Log10(reduction) + logLevel);
+
+                case ScalingModelKind.ExponentialQuadratic:
+                    {
+                        BigDouble levelTermLog = LogAdd(
+                            logLevel, Log10(exponent) + 2 * logLevel);
+                        BigDouble levelTerm = Pow10(levelTermLog);
+                        return logBase + levelTerm * Log10(ratio);
+                    }
+
+                case ScalingModelKind.ExponentialQuadraticReduction:
+                    {
+                        BigDouble levelTermLog = LogAdd(
+                            logLevel, Log10(exponent) + 2 * logLevel);
+                        BigDouble levelTerm = Pow10(levelTermLog);
+                        BigDouble divisorLog = LogAdd(
+                            BigDouble.Zero, Log10(reduction) + levelTermLog);
+                        return logBase + levelTerm * Log10(ratio) - divisorLog;
+                    }
+
+                case ScalingModelKind.Quadratic:
+                    {
+                        if (quadratic > 0)
+                        {
+                            BigDouble linearLog = Log10(slope) + logLevel;
+                            BigDouble quadLog = Log10(quadratic) + 2 * logLevel;
+                            BigDouble sumLog = LogAdd(
+                                BigDouble.Zero, LogAdd(linearLog, quadLog));
+                            return logBase + sumLog;
+                        }
+
+                        return logBase + LogAdd(
+                            BigDouble.Zero, Log10(slope) + logLevel);
+                    }
+
+                default:
+                    return Log10(RawCostAt(level));
+            }
+        }
+
+        private BigDouble Log10CumulativeCost(BigDouble startLevel, BigDouble count)
+        {
+            if (count <= 0)
+            {
+                return BigDouble.Zero;
+            }
+
+            BigDouble logCount = count.log10();
+            BigDouble logBase = Log10(baseCost);
+            BigDouble endLevel = startLevel + count;
+            BigDouble logEnd = endLevel.log10();
+
+            switch (kind)
+            {
+                case ScalingModelKind.Constant:
+                    return logBase + logCount;
+
+                case ScalingModelKind.Linear:
+                    {
+                        BigDouble term1 = logBase + logCount;
+                        BigDouble term2 = Log10(slope) + logCount
+                            + Log10(count - 1) - System.Math.Log10(2);
+                        return LogAdd(term1, term2);
+                    }
+
+                case ScalingModelKind.Geometric:
+                    {
+                        BigDouble logRatio = Log10(ratio);
+                        return logBase + startLevel * logRatio + count * logRatio
+                            - Log10(ratio - 1);
+                    }
+
+                case ScalingModelKind.LinearGeometric:
+                    {
+                        BigDouble logRatio = Log10(ratio);
+                        BigDouble logFactor = LogAdd(
+                            BigDouble.Zero, Log10(slope) + logEnd);
+                        return logBase + startLevel * logRatio + count * logRatio
+                            - Log10(ratio - 1) + logFactor;
+                    }
+
+                case ScalingModelKind.GeometricReduction:
+                    {
+                        BigDouble last = Log10CostAt(startLevel + count - 1);
+                        return last + Log10(ratio) - Log10(ratio - 1);
+                    }
+
+                case ScalingModelKind.ExponentialQuadratic:
+                case ScalingModelKind.ExponentialQuadraticReduction:
+                    return Log10CostAt(startLevel + count - 1);
+
+                case ScalingModelKind.Quadratic:
+                    {
+                        BigDouble start = startLevel > 0 ? startLevel : BigDouble.Zero;
+                        BigDouble logStart = start > 0 ? start.log10() : BigDouble.Zero;
+
+                        BigDouble termCount = logBase + logCount;
+                        BigDouble termLinear = logBase + Log10(slope) + logCount
+                            + LogAdd(logStart, logCount) - System.Math.Log10(2);
+
+                        BigDouble cube = 3 * logCount - System.Math.Log10(3);
+                        BigDouble startSquared = 2 * logStart + logCount;
+                        BigDouble startCount = logStart + 2 * logCount;
+                        BigDouble sum2 = LogAdd(
+                            LogAdd(cube, startSquared), startCount);
+                        BigDouble termQuadratic = logBase + Log10(quadratic) + sum2;
+
+                        return LogAdd(termCount, LogAdd(termLinear, termQuadratic));
+                    }
+
+                default:
+                    return Log10(CumulativeCost(startLevel, count));
+            }
+        }
+
+        public BigDouble RawCostAt(BigDouble level)
+        {
+            if (level < 0)
+            {
+                level = BigDouble.Zero;
+            }
+
+            switch (kind)
+            {
+                case ScalingModelKind.Constant:
+                    return baseCost;
+
+                case ScalingModelKind.Linear:
+                    return baseCost + slope * level;
+
+                case ScalingModelKind.Geometric:
+                    return baseCost * BigDouble.Pow(ratio, level);
+
+                case ScalingModelKind.LinearGeometric:
+                    return baseCost * (BigDouble.One + slope * level) * BigDouble.Pow(ratio, level);
+
+                case ScalingModelKind.GeometricReduction:
+                    return baseCost * BigDouble.Pow(ratio, level) / (BigDouble.One + reduction * level);
+
+                case ScalingModelKind.ExponentialQuadratic:
+                    {
+                        BigDouble scaledStacking = BigDouble.Pow(ratio, level);
+                        BigDouble exponentFactor = BigDouble.One + exponent * level;
+                        return baseCost * BigDouble.Pow(scaledStacking, exponentFactor);
+                    }
+
+                case ScalingModelKind.ExponentialQuadraticReduction:
+                    {
+                        BigDouble scaledStacking = BigDouble.Pow(ratio, level);
+                        BigDouble exponentFactor = BigDouble.One + exponent * level;
+                        BigDouble adjustedReduction = reduction * level * exponentFactor;
+                        return baseCost * BigDouble.Pow(scaledStacking, exponentFactor)
+                            / (BigDouble.One + adjustedReduction);
+                    }
+
+                case ScalingModelKind.Quadratic:
+                    if (exponent > 0)
+                    {
+                        BigDouble adjusted = slope * level * (BigDouble.One + exponent * level);
+                        return baseCost * (BigDouble.One + adjusted);
+                    }
+                    return baseCost * (BigDouble.One + slope * level);
+
+                default:
+                    return BigDouble.MaxValue;
+            }
+        }
+
+        public BigDouble CumulativeCost(BigDouble startLevel, BigDouble count)
+        {
+            if (count <= 0)
+            {
+                return BigDouble.Zero;
+            }
+
+            if (IsTailModel(kind) && roundTo <= 0)
+            {
+                return TailCumulative(startLevel, count);
+            }
+
+            if (roundTo > 0)
+            {
+                if (count <= DirectSumLimit)
+                {
+                    return DirectCumulative(startLevel, count);
+                }
+
+                // Rounding is sub-precision once the gain count is large; the
+                // smooth formula keeps the search O(1) for bulk gains.
+                return SmoothCumulative(startLevel, count);
+            }
+
+            return SmoothCumulative(startLevel, count);
+        }
+
+        private static bool IsTailModel(ScalingModelKind kind)
+        {
+            return kind == ScalingModelKind.GeometricReduction
+                || kind == ScalingModelKind.ExponentialQuadratic
+                || kind == ScalingModelKind.ExponentialQuadraticReduction;
+        }
+
+        private BigDouble DirectCumulative(BigDouble startLevel, BigDouble count)
+        {
+            BigDouble total = BigDouble.Zero;
+            BigDouble level = startLevel;
+            BigDouble limit = startLevel + count;
+            if (!(limit > startLevel))
+            {
+                // At this precision every level step is indistinguishable.
+                return CostAt(startLevel) * count;
+            }
+
+            int guard = 0;
+            while (level < limit && guard++ < DirectSumLimit)
+            {
+                BigDouble term = CostAt(level);
+                total += term;
+
+                BigDouble next = level + BigDouble.One;
+                if (!(next > level))
+                {
+                    // At layer 2+ adding one level is not representable. For
+                    // growing series the last term dominates; for flat series
+                    // multiply the indistinguishable term by the remaining count.
+                    BigDouble remaining = limit - level;
+                    if (!(remaining > 1))
+                    {
+                        return total;
+                    }
+
+                    if (IsTailModel(kind))
+                    {
+                        return total;
+                    }
+
+                    return total + term * (remaining - BigDouble.One);
+                }
+
+                level = next;
+            }
+            return total;
+        }
+
+        private BigDouble TailCumulative(BigDouble startLevel, BigDouble count)
+        {
+            if (count <= DirectSumLimit)
+            {
+                return DirectCumulative(startLevel, count);
+            }
+
+            BigDouble endLevel = startLevel + count - BigDouble.One;
+            BigDouble last = CostAt(endLevel);
+            if (BigDouble.IsNaN(last) || BigDouble.IsInfinity(last) || last <= 0)
+            {
+                return BigDouble.MaxValue;
+            }
+
+            // Tail is a one-shot geometric factor. For the reduction models the
+            // denominator changes slowly compared with the exponential ratio, so
+            // the standard geometric tail is accurate to well below BigDouble
+            // precision at the levels where this path is used.
+            if (kind == ScalingModelKind.GeometricReduction && ratio > 1)
+            {
+                return last * (ratio / (ratio - 1));
+            }
+
+            if ((kind == ScalingModelKind.ExponentialQuadratic
+                    || kind == ScalingModelKind.ExponentialQuadraticReduction)
+                && ratio > 1)
+            {
+                // Consecutive-term ratio at the tail: r^(-(1 + 2*e*N - e)).
+                BigDouble exponentArg = BigDouble.One + 2 * exponent * endLevel - exponent;
+                BigDouble logRatioTerm = -exponentArg * Log10(ratio);
+                BigDouble ratioTerm = Pow10(logRatioTerm);
+                if (ratioTerm > 0 && ratioTerm < 1)
+                {
+                    return last / (BigDouble.One - ratioTerm);
+                }
+            }
+
+            return last;
+        }
+
+        private BigDouble SmoothCumulative(BigDouble startLevel, BigDouble count)
+        {
+            if (count <= 0)
+            {
+                return BigDouble.Zero;
+            }
+
+            switch (kind)
+            {
+                case ScalingModelKind.Constant:
+                    return baseCost * count;
+
+                case ScalingModelKind.Linear:
+                    return (baseCost * count) + (slope * (count * startLevel + count * (count - 1) / 2));
+
+                case ScalingModelKind.Geometric:
+                    if (ratio == 1)
+                    {
+                        return baseCost * count;
+                    }
+                    return baseCost * BigDouble.Pow(ratio, startLevel)
+                        * ((BigDouble.Pow(ratio, count) - 1) / (ratio - 1));
+
+                case ScalingModelKind.LinearGeometric:
+                    {
+                        if (ratio == 1)
+                        {
+                            return baseCost * (count + slope * (count * startLevel + count * (count - 1) / 2));
+                        }
+
+                        BigDouble ratioPowCount = BigDouble.Pow(ratio, count);
+                        BigDouble t0 = (ratioPowCount - 1) / (ratio - 1);
+                        BigDouble denominator = (BigDouble.One - ratio) * (BigDouble.One - ratio);
+                        BigDouble t1 = (ratio - count * ratioPowCount + (count - 1) * ratioPowCount * ratio)
+                            / denominator;
+                        BigDouble prefix = BigDouble.Pow(ratio, startLevel);
+                        BigDouble sum0 = prefix * t0;
+                        BigDouble sum1 = prefix * (startLevel * t0 + t1);
+                        return baseCost * (sum0 + slope * sum1);
+                    }
+
+                case ScalingModelKind.Quadratic:
+                    {
+                        BigDouble sum1 = count * startLevel + count * (count - 1) / 2;
+                        BigDouble sum2 = count * startLevel * startLevel
+                            + startLevel * count * (count - 1)
+                            + count * (count - 1) * (2 * count - 1) / 6;
+                        return baseCost * (count + slope * sum1 + quadratic * sum2);
+                    }
+
+                default:
+                    return TailCumulative(startLevel, count);
+            }
+        }
+
+        public BucketResult FindAffordable(BigDouble startLevel, BigDouble availableXp, BigDouble maxCount)
+        {
+            if (maxCount < 1 || BigDouble.IsNaN(availableXp) || availableXp <= 0)
+            {
+                return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+            }
+
+            if (BigDouble.IsInfinity(availableXp) && availableXp > 0)
+            {
+                return new BucketResult(maxCount, CumulativeCost(startLevel, maxCount));
+            }
+
+            if (availableXp.layer >= 2 || startLevel.layer >= 2)
+            {
+                return FindAffordableLog(startLevel, availableXp, maxCount);
+            }
+
+            BigDouble firstCost = CostAt(startLevel);
+            if (BigDouble.IsNaN(firstCost) || !IsAffordable(firstCost, availableXp))
+            {
+                return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+            }
+
+            BigDouble estimate = EstimateCount(startLevel, availableXp, maxCount);
+            if (startLevel > 1_000_000 && firstCost > 0)
+            {
+                // Absolute-level estimates collapse once the current level is
+                // already near them. At high levels the marginal cost at the
+                // current level is the reliable first-order estimate.
+                BigDouble marginalEstimate = availableXp / firstCost;
+                if (marginalEstimate < 1)
+                {
+                    marginalEstimate = BigDouble.One;
+                }
+                if (marginalEstimate < estimate || estimate <= startLevel)
+                {
+                    estimate = marginalEstimate;
+                }
+                if (estimate > maxCount)
+                {
+                    estimate = maxCount;
+                }
+            }
+
+            BigDouble count = BigDouble.Floor(
+                Refine(startLevel, availableXp, estimate, maxCount));
+            if (count <= 0)
+            {
+                return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+            }
+
+            BigDouble cost = CumulativeCost(startLevel, count);
+            if (cost > availableXp)
+            {
+                cost = availableXp;
+            }
+            return new BucketResult(count, SanitizeCost(cost));
+        }
+
+        private BigDouble EstimateCount(BigDouble startLevel, BigDouble availableXp, BigDouble maxCount)
+        {
+            BigDouble estimate;
+            switch (kind)
+            {
+                case ScalingModelKind.Constant:
+                    estimate = baseCost > 0 ? BigDouble.Floor(availableXp / baseCost) : BigDouble.One;
+                    break;
+
+                case ScalingModelKind.Linear:
+                    estimate = EstimateLinear(startLevel, availableXp);
+                    break;
+
+                case ScalingModelKind.Geometric:
+                case ScalingModelKind.LinearGeometric:
+                case ScalingModelKind.GeometricReduction:
+                    estimate = EstimateGeometric(startLevel, availableXp);
+                    if (kind == ScalingModelKind.LinearGeometric && slope > 0)
+                    {
+                        estimate = estimate + BigDouble.One;
+                    }
+                    if (kind == ScalingModelKind.GeometricReduction)
+                    {
+                        estimate = estimate * 1.1 + 8;
+                    }
+                    break;
+
+                case ScalingModelKind.ExponentialQuadratic:
+                case ScalingModelKind.ExponentialQuadraticReduction:
+                    estimate = EstimateExponentialQuadratic(startLevel, availableXp);
+                    break;
+
+                case ScalingModelKind.Quadratic:
+                    estimate = EstimateQuadratic(startLevel, availableXp);
+                    break;
+
+                default:
+                    estimate = BigDouble.One;
+                    break;
+            }
+
+            if (estimate < 1)
+            {
+                estimate = BigDouble.One;
+            }
+            if (estimate > maxCount)
+            {
+                estimate = maxCount;
+            }
+            return estimate;
+        }
+
+        private BigDouble EstimateLinear(BigDouble startLevel, BigDouble availableXp)
+        {
+            if (!(slope > 0))
+            {
+                return baseCost > 0 ? BigDouble.Floor(availableXp / baseCost) : BigDouble.One;
+            }
+
+            BigDouble a = slope / 2;
+            BigDouble b = baseCost + slope * (startLevel - 0.5);
+            BigDouble c = -availableXp;
+            BigDouble discriminant = b * b - 4 * a * c;
+            if (discriminant < 0)
+            {
+                return BigDouble.One;
+            }
+
+            BigDouble result = (-b + SafeSqrt(discriminant)) / (2 * a);
+            return result > 0 ? BigDouble.Floor(result) : BigDouble.One;
+        }
+
+        private BigDouble EstimateGeometric(BigDouble startLevel, BigDouble availableXp)
+        {
+            if (!(ratio > 1))
+            {
+                return BigDouble.One;
+            }
+
+            BigDouble first = baseCost * BigDouble.Pow(ratio, startLevel);
+            if (!(first > 0))
+            {
+                return BigDouble.One;
+            }
+
+            BigDouble inside = BigDouble.One + (availableXp * (ratio - 1) / first);
+            if (!(inside > 1))
+            {
+                return BigDouble.One;
+            }
+
+            return BigDouble.Floor(inside.log(ratio));
+        }
+
+        private BigDouble EstimateExponentialQuadratic(BigDouble startLevel, BigDouble availableXp)
+        {
+            if (!(ratio > 1) || availableXp <= baseCost)
+            {
+                return BigDouble.One;
+            }
+
+            BigDouble target = (availableXp / baseCost).log(ratio);
+            if (!(target > 0))
+            {
+                return BigDouble.One;
+            }
+
+            BigDouble level;
+            if (exponent > 0)
+            {
+                BigDouble discriminant = BigDouble.One + 4 * exponent * target;
+                level = (-BigDouble.One + SafeSqrt(discriminant)) / (2 * exponent);
+            }
+            else
+            {
+                level = target;
+            }
+
+            BigDouble count = level - startLevel + BigDouble.One;
+            return count > 1 ? BigDouble.Floor(count) : BigDouble.One;
+        }
+
+        private BigDouble EstimateQuadratic(BigDouble startLevel, BigDouble availableXp)
+        {
+            if (!(baseCost > 0) || availableXp <= baseCost)
+            {
+                return BigDouble.One;
+            }
+
+            BigDouble inside = availableXp / baseCost - 1;
+            BigDouble count;
+            if (quadratic > 0)
+            {
+                BigDouble targetRatio = availableXp / baseCost;
+                BigDouble logTarget = targetRatio.log10();
+                BigDouble logQuad = quadratic.log10();
+                if (logTarget + logQuad > 1)
+                {
+                    // Cumulative cost is dominated by the cubic term:
+                    // available/base ~= quadratic * N^3 / 3.
+                    BigDouble logN = (logTarget + System.Math.Log10(3) - logQuad) / 3;
+                    count = Pow10(logN) - startLevel;
+                }
+                else
+                {
+                    BigDouble discriminant = slope * slope + 4 * quadratic * inside;
+                    count = (-slope + SafeSqrt(discriminant)) / (2 * quadratic);
+                }
+            }
+            else if (slope > 0)
+            {
+                count = inside / slope;
+            }
+            else
+            {
+                return BigDouble.One;
+            }
+
+            count -= startLevel;
+            return count > 1 ? BigDouble.Floor(count) : BigDouble.One;
+        }
+
+        private BucketResult FindAffordableLog(
+            BigDouble startLevel, BigDouble availableXp, BigDouble maxCount)
+        {
+            BigDouble logAvail = availableXp.log10();
+            BigDouble logBase = Log10(baseCost);
+            BigDouble logMax = maxCount > 0 ? maxCount.log10() : BigDouble.Zero;
+            BigDouble logRatio = Log10(ratio);
+            BigDouble logN;
+
+            switch (kind)
+            {
+                case ScalingModelKind.Constant:
+                    logN = logAvail - logBase;
+                    break;
+
+                case ScalingModelKind.Linear:
+                    logN = (logAvail + System.Math.Log10(2) - Log10(slope)) / 2;
+                    break;
+
+                case ScalingModelKind.Geometric:
+                case ScalingModelKind.LinearGeometric:
+                case ScalingModelKind.GeometricReduction:
+                    if (!(ratio > 1))
+                    {
+                        return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+                    }
+                    {
+                        BigDouble geometricCount = (logAvail - logBase
+                            - startLevel * logRatio + Log10(ratio - 1)) / logRatio;
+                        if (!(geometricCount > 0))
+                        {
+                            return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+                        }
+                        logN = geometricCount.log10();
+                    }
+                    break;
+
+                case ScalingModelKind.Quadratic:
+                    if (quadratic > 0)
+                    {
+                        logN = (logAvail - logBase - Log10(quadratic)
+                            + System.Math.Log10(3)) / 3;
+                    }
+                    else if (slope > 0)
+                    {
+                        logN = (logAvail - logBase + System.Math.Log10(2)
+                            - Log10(slope)) / 2;
+                    }
+                    else
+                    {
+                        return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+                    }
+                    break;
+
+                case ScalingModelKind.ExponentialQuadratic:
+                case ScalingModelKind.ExponentialQuadraticReduction:
+                    {
+                        BigDouble denominator = exponent * logRatio;
+                        if (!(denominator > 0))
+                        {
+                            return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+                        }
+                        BigDouble inner = (logAvail - logBase) / denominator;
+                        if (!(inner > 0))
+                        {
+                            return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+                        }
+                        logN = inner.log10() / 2;
+                        break;
+                    }
+
+                default:
+                    return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+            }
+
+            if (BigDouble.IsNaN(logN) || BigDouble.IsInfinity(logN))
+            {
+                return new BucketResult(BigDouble.Zero, BigDouble.Zero);
+            }
+            if (logN < 0)
+            {
+                logN = BigDouble.Zero;
+            }
+            if (logMax > 0 && logN > logMax)
+            {
+                logN = logMax;
+            }
+
+            for (int i = 0; i < 24; i++)
+            {
+                BigDouble count = Pow10(logN);
+                if (count < 1)
+                {
+                    count = BigDouble.One;
+                }
+                if (count > maxCount)
+                {
+                    count = maxCount;
+                }
+
+                BigDouble logCost = Log10CumulativeCost(startLevel, count);
+                BigDouble delta = logCost - logAvail;
+                if (BigDouble.IsNaN(delta))
+                {
+                    break;
+                }
+                if (BigDouble.Abs(delta) <= 1e-6)
+                {
+                    break;
+                }
+
+                BigDouble step;
+                switch (kind)
+                {
+                    case ScalingModelKind.Constant:
+                        step = delta;
+                        break;
+                    case ScalingModelKind.Linear:
+                        step = delta / 2;
+                        break;
+                    case ScalingModelKind.Quadratic:
+                        step = delta / 3;
+                        break;
+                    case ScalingModelKind.Geometric:
+                    case ScalingModelKind.LinearGeometric:
+                    case ScalingModelKind.GeometricReduction:
+                        {
+                            BigDouble currentCount = Pow10(logN);
+                            BigDouble adjusted = currentCount - delta / logRatio;
+                            if (!(adjusted > 0))
+                            {
+                                adjusted = BigDouble.One;
+                            }
+                            logN = adjusted.log10();
+                            if (logN < 0)
+                            {
+                                logN = BigDouble.Zero;
+                            }
+                            if (logMax > 0 && logN > logMax)
+                            {
+                                logN = logMax;
+                            }
+                            continue;
+                        }
+                    default:
+                        {
+                            BigDouble baseDiff = logCost - logBase;
+                            if (!(baseDiff > 0))
+                            {
+                                step = BigDouble.Zero;
+                            }
+                            else
+                            {
+                                step = delta / (2 * baseDiff);
+                            }
+                            break;
+                        }
+                }
+
+                logN -= step;
+                if (BigDouble.IsNaN(logN) || BigDouble.IsInfinity(logN))
+                {
+                    break;
+                }
+                if (logN < 0)
+                {
+                    logN = BigDouble.Zero;
+                    break;
+                }
+                if (logMax > 0 && logN > logMax)
+                {
+                    logN = logMax;
+                }
+            }
+
+            BigDouble result = Pow10(logN);
+            if (result < 1)
+            {
+                result = BigDouble.One;
+            }
+            if (result > maxCount)
+            {
+                result = maxCount;
+            }
+
+            BigDouble cost = Pow10(Log10CumulativeCost(startLevel, result));
+            if (BigDouble.IsNaN(cost) || cost < 0 || BigDouble.IsInfinity(cost))
+            {
+                cost = BigDouble.MaxValue;
+            }
+            if (cost > availableXp)
+            {
+                cost = availableXp;
+            }
+
+            return new BucketResult(result, cost);
+        }
+
+        private BigDouble RefineHuge(
+            BigDouble startLevel, BigDouble availableXp, BigDouble estimate, BigDouble maxCount)
+        {
+            BigDouble maxLog = maxCount > 0 ? maxCount.log10() : BigDouble.Zero;
+            BigDouble logHigh = estimate > 0 ? estimate.log10() : BigDouble.Zero;
+            if (maxLog > 0 && logHigh > maxLog)
+            {
+                logHigh = maxLog;
+            }
+
+            int guard = 0;
+            while (guard++ < 32)
+            {
+                BigDouble highCount = Pow10(logHigh);
+                if (!IsAffordable(CumulativeCost(startLevel, highCount), availableXp))
+                {
+                    break;
+                }
+                if (maxLog > 0 && logHigh >= maxLog)
+                {
+                    return maxCount;
+                }
+                logHigh += BigDouble.One;
+            }
+
+            BigDouble logLow = BigDouble.Zero;
+            for (int i = 0; i < 128; i++)
+            {
+                BigDouble logMid = (logLow + logHigh) / 2;
+                if (!(logMid > logLow) || !(logMid < logHigh))
+                {
+                    break;
+                }
+
+                BigDouble count = Pow10(logMid);
+                if (IsAffordable(CumulativeCost(startLevel, count), availableXp))
+                {
+                    logLow = logMid;
+                }
+                else
+                {
+                    logHigh = logMid;
+                }
+
+                if (logHigh - logLow <= 1e-9)
+                {
+                    break;
+                }
+            }
+
+            BigDouble result = Pow10(logLow);
+            if (result < 1)
+            {
+                result = BigDouble.One;
+            }
+            if (result > maxCount)
+            {
+                result = maxCount;
+            }
+            return result;
+        }
+
+        private static BigDouble Pow10(BigDouble exponent)
+        {
+            if (BigDouble.IsNaN(exponent))
+            {
+                return BigDouble.One;
+            }
+            if (BigDouble.IsInfinity(exponent))
+            {
+                return exponent > 0 ? BigDouble.MaxValue : BigDouble.One;
+            }
+            return exponent.pow10();
+        }
+
+        private BigDouble Refine(BigDouble startLevel, BigDouble availableXp, BigDouble estimate, BigDouble maxCount)
+        {
+            if (estimate.layer >= 2 || estimate > 1_000_000_000_000)
+            {
+                return RefineHuge(startLevel, availableXp, estimate, maxCount);
+            }
+
+            BigDouble low;
+            BigDouble high;
+            BigDouble cost = CumulativeCost(startLevel, estimate);
+            int guard = 0;
+
+            if (IsAffordable(cost, availableXp))
+            {
+                low = estimate;
+                BigDouble step = estimate;
+                if (step < 1)
+                {
+                    step = 1;
+                }
+
+                high = maxCount;
+                bool foundHigh = false;
+                while (guard++ < SearchIterationLimit && low < maxCount)
+                {
+                    BigDouble next = low + step;
+                    if (next > maxCount)
+                    {
+                        next = maxCount;
+                    }
+                    if (next <= low)
+                    {
+                        break;
+                    }
+
+                    if (IsAffordable(CumulativeCost(startLevel, next), availableXp))
+                    {
+                        low = next;
+                        step *= 2;
+                        if (step > maxCount)
+                        {
+                            step = maxCount;
+                        }
+                    }
+                    else
+                    {
+                        high = next;
+                        foundHigh = true;
+                        break;
+                    }
+                }
+
+                if (!foundHigh)
+                {
+                    high = maxCount;
+                    if (IsAffordable(CumulativeCost(startLevel, high), availableXp))
+                    {
+                        return high;
+                    }
+                }
+            }
+            else
+            {
+                low = BigDouble.Zero;
+                high = estimate;
+            }
+
+            guard = 0;
+            while (high - low > 1 && guard++ < SearchIterationLimit)
+            {
+                BigDouble mid = BigDouble.Floor((low + high) / 2);
+                if (!(mid > low) || !(mid < high))
+                {
+                    break;
+                }
+
+                if (IsAffordable(CumulativeCost(startLevel, mid), availableXp))
+                {
+                    low = mid;
+                }
+                else
+                {
+                    high = mid;
+                }
+            }
+
+            guard = 0;
+            while (low < maxCount && guard++ < 16)
+            {
+                BigDouble next = low + BigDouble.One;
+                if (!(next > low))
+                {
+                    break;
+                }
+                if (!IsAffordable(CumulativeCost(startLevel, next), availableXp))
+                {
+                    break;
+                }
+                low = next;
+            }
+
+            return low;
+        }
+
+        private static BigDouble SafeSqrt(BigDouble value)
+        {
+            if (BigDouble.IsNaN(value) || value <= 0)
+            {
+                return BigDouble.Zero;
+            }
+
+            BigDouble log = value.log10();
+            if (BigDouble.IsNaN(log) || BigDouble.IsInfinity(log))
+            {
+                return BigDouble.MaxValue;
+            }
+
+            // BE's sqrt loses precision/throws on very large layer-1 values.
+            if (BigDouble.IsInfinity(value) || value.layer >= 2 || log > 1_000_000)
+            {
+                return (log / 2).pow10();
+            }
+
+            try
+            {
+                return BigDouble.Sqrt(value);
+            }
+            catch
+            {
+                return (log / 2).pow10();
+            }
+        }
+
+        private static bool IsAffordable(BigDouble cost, BigDouble availableXp)
+        {
+            if (cost <= availableXp)
+            {
+                return true;
+            }
+            if (!(availableXp > 0))
+            {
+                return false;
+            }
+            return cost <= availableXp * (BigDouble.One + 1e-9);
+        }
+
+        private static BigDouble SanitizeCost(BigDouble cost)
+        {
+            if (BigDouble.IsNaN(cost) || cost < 0)
+            {
+                return BigDouble.MaxValue;
+            }
+            if (BigDouble.IsInfinity(cost))
+            {
+                return BigDouble.MaxValue;
+            }
+            return cost;
+        }
+
+        private static bool Validate(ScalingModel model, ValueModifierList list, BigDouble baseCost)
+        {
+            BigDouble[] levels = { 0, 1, 2, 3, 5, 10, 25, 100 };
+            foreach (BigDouble level in levels)
+            {
+                BigDouble expected;
+                try
+                {
+                    expected = BigDoubleBridge.ToNew(list.MultiplyScalar(level).Adjust(baseCost));
+                }
+                catch
+                {
+                    return false;
+                }
+
+                if (!ApproximatelyEqual(expected, model.RawCostAt(level)))
+                {
+                    return false;
+                }
+            }
+
+            return true;
+        }
+
+        private static bool ApproximatelyEqual(BigDouble left, BigDouble right)
+        {
+            if (left == right)
+            {
+                return true;
+            }
+            if (BigDouble.IsNaN(left) || BigDouble.IsNaN(right))
+            {
+                return false;
+            }
+            if (BigDouble.IsInfinity(left) || BigDouble.IsInfinity(right))
+            {
+                return BigDouble.IsInfinity(left) && BigDouble.IsInfinity(right)
+                    && ((left > 0) == (right > 0));
+            }
+
+            BigDouble scale = BigDouble.Max(BigDouble.Abs(left), BigDouble.Abs(right));
+            if (scale == 0)
+            {
+                return true;
+            }
+
+            BigDouble absDiff = BigDouble.Abs(left - right);
+            if (absDiff <= scale * 1e-9)
+            {
+                return true;
+            }
+
+            if (left > 0 && right > 0)
+            {
+                return BigDouble.Abs(left.log10() - right.log10()) <= 1e-9;
+            }
+
+            return false;
+        }
+
+        public static string Describe(ValueModifierList list)
+        {
+            if (list == null)
+            {
+                return "list=null";
+            }
+
+            StringBuilder builder = new();
+            builder.Append("mods=[");
+            for (int i = 0; i < list.modifiers.Count; i++)
+            {
+                if (i > 0)
+                {
+                    builder.Append(", ");
+                }
+                builder.Append(Format(list.modifiers[i]));
+            }
+            builder.Append("] exp=[");
+            for (int i = 0; i < list.exponents.Count; i++)
+            {
+                if (i > 0)
+                {
+                    builder.Append(", ");
+                }
+                builder.Append(Format(list.exponents[i]));
+            }
+            builder.Append(']');
+            return builder.ToString();
+        }
+
+        private static string Format(ValueModifier modifier)
+        {
+            return $"{modifier.type}(real={BigDoubleBridge.ToNew(modifier.GetRealAdjust())},order={modifier.order})";
+        }
+
+        public static void LogUnknown(string context, ValueModifierList list, BigDouble roundTo, string reason)
+        {
+            if (SuppressUnknownLog)
+            {
+                return;
+            }
+
+            string key = context + "|" + Describe(list) + "|" + roundTo.ToString() + "|" + reason;
+            if (!LoggedUnknown.Add(key))
+            {
+                return;
+            }
+
+            Debug.LogWarning(
+                $"[ScalingModel] Unsupported cost stack for {context}; gains will be 0. " +
+                $"stack={Describe(list)} round={roundTo} reason={reason}");
+        }
+
+        public readonly struct BucketResult
+        {
+            public readonly BigDouble Count;
+            public readonly BigDouble Cost;
+
+            public BucketResult(BigDouble count, BigDouble cost)
+            {
+                Count = count;
+                Cost = cost;
+            }
+        }
+    }
+}

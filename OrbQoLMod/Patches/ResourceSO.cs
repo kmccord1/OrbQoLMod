@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -7,13 +7,13 @@ using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
+using OrbQoLMod.CostModels;
 using UnityEngine;
 
 namespace OrbQoLMod.Patches
 {
     using BigDouble = BreakEternity.BigDouble;
 
-    // so the way this optimization works rn is a little cursed... gonna redo it later with custom formulas for every modifier path :)
     [HarmonyPatch(typeof(ResourceSO), "CheckIfLeveledUp", [])]
     public static class ResourceSO_CheckIfLeveledUp
     {
@@ -57,13 +57,11 @@ namespace OrbQoLMod.Patches
 
                 BigDouble gained = ResourceSO_Helpers.CalculateGainedLevels(
                     __instance, quantity, maxQuantity, level, out BigDouble exactCost);
-                ResourceSO_Helpers.CapGainedLevels(
-                    __instance, level, quantity, ref gained, ref exactCost);
 
                 if (gained <= 0)
                 {
-                    gained = BigDouble.One;
-                    exactCost = maxQuantity;
+                    ResourceSO_Helpers.MarkUnchanged(__instance, level, quantity);
+                    return false;
                 }
 
                 if (level + gained == level)
@@ -118,19 +116,19 @@ namespace OrbQoLMod.Patches
             {
                 EventLogManager.CreateLogPopup(TooltipNode.List(
                 [
-                    __instance.levelVariable.GetNamedDisplayNode("+" + totalGained.ToString())
+                    __instance.levelVariable.GetNamedDisplayNode("+" + Utils.BeautifyNumber(totalGained))
                 ]).Concat(item).ToList());
                 EventLogManager.CreateLog("Leveled", __instance.levelVariable)
-                    .SetExtra("Lv " + startLevel.ToString() + " -> " + level.ToString());
+                    .SetExtra("Lv " + Utils.BeautifyNumber(startLevel) + " -> " + Utils.BeautifyNumber(level));
             }
             else
             {
                 EventLogManager.CreateLogPopup(TooltipNode.List(
                 [
-                    __instance.CreateTooltipNode("+" + totalGained.ToString(), "Level")
+                    __instance.CreateTooltipNode("+" + Utils.BeautifyNumber(totalGained), "Level")
                 ]).Concat(item).ToList());
                 EventLogManager.CreateLog("Completed", __instance)
-                    .SetExtra("Lv " + startLevel.ToString() + " -> " + level.ToString());
+                    .SetExtra("Lv " + Utils.BeautifyNumber(startLevel) + " -> " + Utils.BeautifyNumber(level));
             }
 
             return false;
@@ -426,7 +424,7 @@ namespace OrbQoLMod.Patches
                 : ResourceSO_Helpers.GetAppliedLevels(__instance);
             BigDouble displayLevel = level + 1;
 
-            string text = "Lv " + Utils.Colorize(displayLevel.ToString(), Color.white)
+            string text = "Lv " + Utils.Colorize(Utils.BeautifyNumber(displayLevel), Color.white)
                 + " in " + Utils.Colorize(Utils.BeautifyNumber(__instance.GetMissing()), Color.white)
                 + " Xp:";
 
@@ -527,6 +525,7 @@ namespace OrbQoLMod.Patches
 
         private static readonly ConditionalWeakTable<ResourceSO, AppliedLevelsBox> AppliedLevels = new();
         private static readonly ConditionalWeakTable<ResourceSO, UnchangedLevelBox> UnchangedLevels = new();
+        
 
         public static BigDouble GetAppliedLevels(ResourceSO resource)
         {
@@ -624,18 +623,46 @@ namespace OrbQoLMod.Patches
             resource.Spend(amount, isRaw, pauseLoss, triggerDecay, triggerReplenish);
         }
 
+        public static BigDouble CalculateGainedLevels(
+            ResourceSO resource, BigDouble quantity, BigDouble currentMaxQuantity,
+            BigDouble currentLevel, out BigDouble exactCost)
+        {
+            exactCost = BigDouble.Zero;
+            if (resource == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            ScalingModel model = ScalingModel.TryCreateForResource(
+                resource, currentMaxQuantity, Describe(resource));
+            if (model == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            ScalingModel.BucketResult result = model.FindAffordable(
+                currentLevel, quantity, quantity > 0 ? quantity : BigDouble.One);
+            if (result.Count <= 0)
+            {
+                return BigDouble.Zero;
+            }
+
+            exactCost = result.Cost;
+            return result.Count;
+        }
+
+        private static string Describe(ResourceSO resource)
+        {
+            string name = resource.GetName();
+            return $"ResourceSO {resource.resourceType} '{name}'";
+        }
+
         public static bool TryReadSaveLevels(JObject data, out BigDouble levels)
         {
             levels = BigDouble.Zero;
             if (data == null)
             {
                 return false;
-            }
-
-            // Older mod builds wrote the exact value to appliedLevelsBD.
-            if (TryParseLevelToken(data["appliedLevelsBD"], out levels))
-            {
-                return true;
             }
 
             return TryParseLevelToken(data["appliedLevels"], out levels);
@@ -658,973 +685,6 @@ namespace OrbQoLMod.Patches
             {
                 return false;
             }
-        }
-
-        private enum CostShapeKind
-        {
-            Unsupported,
-            Linear,
-            Constant,
-            Decreasing,
-            Geometric
-        }
-
-        private readonly struct CostShape
-        {
-            public readonly CostShapeKind Kind;
-            public readonly BigDouble C0;
-            public readonly BigDouble Delta;
-            public readonly BigDouble Ratio;
-
-            public CostShape(CostShapeKind kind, BigDouble c0, BigDouble delta, BigDouble ratio)
-            {
-                Kind = kind;
-                C0 = c0;
-                Delta = delta;
-                Ratio = ratio;
-            }
-        }
-
-        private readonly struct ExponentCostModel
-        {
-            public readonly BigDouble A;
-            public readonly BigDouble B;
-            public readonly BigDouble C;
-
-            public ExponentCostModel(BigDouble a, BigDouble b, BigDouble c)
-            {
-                A = a;
-                B = b;
-                C = c;
-            }
-        }
-
-        private static readonly BigDouble ExactTailLevels = 1024;
-        private static readonly BigDouble BinarySearchLimit = 1000000000;
-        private static readonly BigDouble MaxRunawayGain = long.MaxValue;
-
-        /// <summary>
-        /// O(1) cost model for resources whose maxQuantityLevelMods include an Exponent modifier.
-        /// Measured in levels-gained (d) from the CURRENT level, so it supports starting at non-zero levels:
-        ///   log10(cost_d) = a*d^2 + bEff*d + cEff, where
-        ///   a     = e * log10(s)
-        ///   bEff  = log10(s) + 2*a*currentLevel
-        ///   cEff  = log10(currentMaxQuantity)
-        /// and cost_d is the XP to buy the (d+1)-th level from the current level.
-        /// NOTE: This probably only works for Modifier MultiStacking with Exponent MultiDiminishing.
-        /// </summary>
-        public static bool CanUseExponentModel(ValueModifierList modList)
-        {
-            if (modList?.modifiers == null || modList.exponents == null || modList.exponents.Count == 0)
-            {
-                return false;
-            }
-
-            bool hasStacking = false;
-            bool hasExponent = false;
-            BigDouble stacking = BigDouble.Zero;
-            BigDouble exponent = BigDouble.Zero;
-
-            foreach (ValueModifier modifier in modList.modifiers)
-            {
-                if (modifier.type == ValueModifier.ValueModifierType.MultiStacking)
-                {
-                    stacking = modifier.GetRealAdjust();
-                    hasStacking = true;
-                    break;
-                }
-            }
-
-            foreach (ValueModifier modifier in modList.exponents)
-            {
-                if (modifier.type == ValueModifier.ValueModifierType.MultiDiminishing)
-                {
-                    exponent = modifier.GetRealAdjust();
-                    hasExponent = true;
-                    break;
-                }
-            }
-
-            return hasStacking && hasExponent && modList.modifiers.Count == 1 && modList.exponents.Count == 1
-                && stacking > 1 && exponent > 0;
-        }
-
-        public static BigDouble CalculateGainedLevels(
-            ResourceSO resource, BigDouble quantity, BigDouble maxQuantity, BigDouble currentLevel, out BigDouble exactCost)
-        {
-            ValueModifierList modList = resource.maxQuantityLevelMods.GetValue();
-            bool hasLevelMods = modList?.modifiers != null && modList.modifiers.Count > 0;
-            bool useExponentModel = hasLevelMods && CanUseExponentModel(modList);
-
-            if (!hasLevelMods)
-            {
-                BigDouble gained = BigDouble.Floor(quantity / maxQuantity);
-                if (gained <= 0)
-                {
-                    gained = BigDouble.One;
-                }
-                exactCost = maxQuantity * gained;
-                return gained;
-            }
-
-            if (useExponentModel)
-            {
-                BigDouble gained = AffordableGainedLevels(modList, maxQuantity, currentLevel, quantity);
-                if (gained <= 0)
-                {
-                    gained = BigDouble.One;
-                }
-                exactCost = GetTotalXpRequired(modList, maxQuantity, currentLevel, gained);
-                return gained;
-            }
-
-            BigDouble fallback = FindAffordableLevels(modList, maxQuantity, quantity, out exactCost);
-            if (fallback <= 0)
-            {
-                fallback = BigDouble.One;
-                exactCost = CostForLevels(modList, maxQuantity, BigDouble.Zero);
-            }
-            return fallback;
-        }
-
-        public static void CapGainedLevels(
-            ResourceSO resource, BigDouble currentLevel, BigDouble quantity,
-            ref BigDouble gained, ref BigDouble exactCost)
-        {
-            if (gained <= 0 || currentLevel <= 0 || quantity <= 0)
-            {
-                return;
-            }
-
-            BigDouble maxQuantity = resource.maxQuantity.GetValue();
-            if (maxQuantity.layer < 2)
-            {
-                return;
-            }
-
-            ValueModifierList modList = resource.maxQuantityLevelMods.GetValue();
-            BigDouble growth = EstimateGrowthFactor(modList);
-            if (growth > 1)
-            {
-                BigDouble target = quantity.log10() / growth.log10();
-                BigDouble capped = target - currentLevel;
-                if (capped < 0)
-                {
-                    capped = BigDouble.Zero;
-                }
-                if (capped < gained)
-                {
-                    gained = capped;
-                    exactCost = quantity;
-                }
-            }
-            else if (gained > 1)
-            {
-                gained = BigDouble.One;
-                exactCost = quantity;
-            }
-        }
-
-        public static BigDouble GetTotalXpRequired(
-            ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble currentLevel, BigDouble gainedLevels)
-        {
-            ExponentCostModel model = GetModel(modList, currentLevel, currentMaxQuantity);
-            return GetTotalXpRequired(in model, gainedLevels);
-        }
-
-        public static BigDouble AffordableGainedLevels(
-            ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble currentLevel, BigDouble availableXp)
-        {
-            ExponentCostModel model = GetModel(modList, currentLevel, currentMaxQuantity);
-            BigDouble logAvailable = availableXp.log10();
-            BigDouble targetLog = logAvailable;
-            BigDouble estimate = BigDouble.Zero;
-
-            for (int i = 0; i < 4; i++)
-            {
-                BigDouble nextEstimate = SolveExponentLevels(in model, targetLog);
-                if (nextEstimate <= 0)
-                {
-                    break;
-                }
-                estimate = nextEstimate;
-
-                BigDouble gap = LogGapAtLevel(in model, estimate - 1);
-                BigDouble factor = TailFactor(gap);
-                BigDouble adjustedLog = logAvailable - factor.log10();
-                if (!(adjustedLog < targetLog))
-                {
-                    break;
-                }
-                targetLog = adjustedLog;
-            }
-
-            if (estimate < 1)
-            {
-                estimate = BigDouble.One;
-            }
-
-            BigDouble cost = GetTotalXpRequired(in model, estimate);
-            int guard = 0;
-            while (cost > availableXp && estimate > 1 && guard++ < 32)
-            {
-                BigDouble next = estimate - 1;
-                if (!(next < estimate))
-                {
-                    BigDouble ratio = availableXp / cost;
-                    if (ratio < 1)
-                    {
-                        next = BigDouble.Floor(estimate * ratio);
-                    }
-                }
-                if (!(next < estimate))
-                {
-                    break;
-                }
-                if (next < 1)
-                {
-                    next = BigDouble.One;
-                }
-                estimate = next;
-                cost = GetTotalXpRequired(in model, estimate);
-            }
-
-            guard = 0;
-            while (guard++ < 16)
-            {
-                BigDouble next = estimate + 1;
-                if (!(next > estimate))
-                {
-                    break;
-                }
-                BigDouble nextCost = GetTotalXpRequired(in model, next);
-                if (nextCost > availableXp)
-                {
-                    break;
-                }
-                estimate = next;
-            }
-
-            return estimate;
-        }
-
-        public static BigDouble FindAffordableLevels(
-            ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble availableXp, out BigDouble exactCost)
-        {
-            exactCost = BigDouble.Zero;
-            CostShape shape = AnalyzeShape(modList, currentMaxQuantity);
-            if (shape.Kind == CostShapeKind.Decreasing)
-            {
-                exactCost = availableXp;
-                return MaxRunawayGain;
-            }
-
-            BigDouble estimate = EstimateAffordableLevels(in shape, modList, currentMaxQuantity, availableXp);
-            if (estimate < 1)
-            {
-                estimate = BigDouble.One;
-            }
-
-            if (estimate <= BinarySearchLimit)
-            {
-                estimate = RefineAffordableLevels(in shape, modList, currentMaxQuantity, availableXp, estimate);
-            }
-            else
-            {
-                estimate = CorrectLargeEstimate(
-                    in shape, modList, currentMaxQuantity, availableXp, estimate);
-            }
-
-            if (estimate < 1)
-            {
-                estimate = BigDouble.One;
-            }
-
-            exactCost = CumulativeCost(in shape, modList, currentMaxQuantity, estimate);
-            if (exactCost > availableXp)
-            {
-                exactCost = availableXp;
-            }
-            return estimate;
-        }
-
-        private static BigDouble CorrectLargeEstimate(
-            in CostShape shape, ValueModifierList modList, BigDouble currentMaxQuantity,
-            BigDouble availableXp, BigDouble estimate)
-        {
-            BigDouble cost = CumulativeCost(in shape, modList, currentMaxQuantity, estimate);
-
-            for (int i = 0; i < 12; i++)
-            {
-                if (BigDouble.IsInfinity(cost))
-                {
-                    BigDouble halved = BigDouble.Floor(estimate / 2);
-                    if (!(halved < estimate))
-                    {
-                        halved = estimate - 1;
-                    }
-                    if (halved < 1)
-                    {
-                        halved = BigDouble.One;
-                    }
-                    estimate = halved;
-                    cost = CumulativeCost(in shape, modList, currentMaxQuantity, estimate);
-                    continue;
-                }
-
-                BigDouble delta = cost.log10() - availableXp.log10();
-                if (delta == 0)
-                {
-                    break;
-                }
-
-                BigDouble derivative = EstimateLogCostDerivative(in shape, modList, estimate);
-                if (!(derivative > 0))
-                {
-                    break;
-                }
-
-                BigDouble relative = (delta / derivative) / estimate;
-                BigDouble factor = BigDouble.One - relative;
-                if (!(factor > 0))
-                {
-                    estimate = BigDouble.One;
-                    cost = CumulativeCost(in shape, modList, currentMaxQuantity, estimate);
-                    continue;
-                }
-
-                BigDouble next = BigDouble.Floor(estimate * factor);
-                if (delta > 0 && !(next < estimate))
-                {
-                    next = estimate - 1;
-                }
-                if (delta < 0 && !(next > estimate))
-                {
-                    next = estimate + 1;
-                }
-                if (next < 1)
-                {
-                    next = BigDouble.One;
-                }
-                if (next == estimate)
-                {
-                    break;
-                }
-
-                estimate = next;
-                cost = CumulativeCost(in shape, modList, currentMaxQuantity, estimate);
-            }
-
-            int guard = 0;
-            while (guard++ < 8)
-            {
-                BigDouble next = estimate + 1;
-                if (!(next > estimate))
-                {
-                    break;
-                }
-                BigDouble nextCost = CumulativeCost(in shape, modList, currentMaxQuantity, next);
-                if (nextCost > availableXp)
-                {
-                    break;
-                }
-                estimate = next;
-            }
-
-            return estimate;
-        }
-
-        private static BigDouble EstimateLogCostDerivative(
-            in CostShape shape, ValueModifierList modList, BigDouble level)
-        {
-            switch (shape.Kind)
-            {
-                case CostShapeKind.Geometric:
-                    return shape.Ratio > 1 ? shape.Ratio.log10() : BigDouble.Zero;
-
-                case CostShapeKind.Linear:
-                    if (shape.Delta > 0 && level > 0)
-                    {
-                        return BigDouble.One / (level * Math.Log(10));
-                    }
-                    return BigDouble.Zero;
-
-                default:
-                    BigDouble growth = EstimateGrowthFactor(modList);
-                    if (growth > 1)
-                    {
-                        return growth.log10();
-                    }
-                    if (level > 0)
-                    {
-                        return BigDouble.One / (level * Math.Log(10));
-                    }
-                    return BigDouble.Zero;
-            }
-        }
-
-        public static BigDouble CostForLevels(ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble levels)
-        {
-            return modList.MultiplyScalar(levels).Adjust(currentMaxQuantity);
-        }
-
-        public static BigDouble SumCostRange(
-            ValueModifierList modList, BigDouble baseValue, BigDouble start, BigDouble count)
-        {
-            if (count <= 0)
-            {
-                return BigDouble.Zero;
-            }
-
-            if (count <= 64)
-            {
-                BigDouble total = BigDouble.Zero;
-                int exactCount = count.ToInt();
-                for (int i = 0; i < exactCount; i++)
-                {
-                    total += CostForLevels(modList, baseValue, start + i);
-                }
-                return total;
-            }
-
-            CostShape shape = AnalyzeShape(modList, baseValue);
-            switch (shape.Kind)
-            {
-                case CostShapeKind.Linear:
-                    return (count * shape.C0)
-                        + (shape.Delta * (count * (((2 * start) + count) - 1) / 2));
-
-                case CostShapeKind.Constant:
-                    return shape.C0 * count;
-
-                case CostShapeKind.Geometric:
-                    return baseValue * (BigDouble.Pow(shape.Ratio, start)
-                        * ((BigDouble.Pow(shape.Ratio, count) - 1) / (shape.Ratio - 1)));
-
-                default:
-                    break;
-            }
-
-            BigDouble topIndex = (start + count) - 1;
-            BigDouble totalTop = CostForLevels(modList, baseValue, topIndex);
-            if (GrowthDominatesTail(modList))
-            {
-                return totalTop;
-            }
-
-            if (count > ExactTailLevels)
-            {
-                BigDouble probeLow = CostForLevels(modList, baseValue, ExactTailLevels - 1);
-                BigDouble probeHigh = CostForLevels(modList, baseValue, ExactTailLevels);
-                if (probeLow > 0 && probeHigh > 0)
-                {
-                    BigDouble ratio = probeHigh / probeLow;
-                    if (ratio > 1 + 1e-9)
-                    {
-                        BigDouble multiplier = ratio / (ratio - 1);
-                        if (multiplier > count)
-                        {
-                            multiplier = count;
-                        }
-                        return totalTop * multiplier;
-                    }
-                }
-                return totalTop * count;
-            }
-
-            BigDouble index = topIndex - 1;
-            int guard = 0;
-            while (index >= start && guard++ < 2048)
-            {
-                BigDouble term = CostForLevels(modList, baseValue, index);
-                if (BigDoubleMath.IsNegligible(term, totalTop))
-                {
-                    break;
-                }
-                totalTop += term;
-                if (totalTop.layer >= 2)
-                {
-                    break;
-                }
-                index -= 1;
-            }
-
-            return totalTop;
-        }
-
-        /// <summary>
-        /// Largest per-level multiplicative factor in the modifier list. When this
-        /// exceeds ~1e16, every term except the last is below BE's precision, so
-        /// callers can skip computing them at all.
-        /// </summary>
-        public static BigDouble EstimateGrowthFactor(ValueModifierList modList)
-        {
-            BigDouble growth = BigDouble.One;
-            if (modList?.modifiers != null)
-            {
-                foreach (ValueModifier mod in modList.modifiers)
-                {
-                    if (mod.type == ValueModifier.ValueModifierType.MultiStacking)
-                    {
-                        BigDouble value = mod.GetRealAdjust();
-                        if (value > growth)
-                        {
-                            growth = value;
-                        }
-                    }
-                }
-            }
-            return growth;
-        }
-
-        public static bool GrowthDominatesTail(ValueModifierList modList)
-        {
-            BigDouble growth = EstimateGrowthFactor(modList);
-            if (growth <= 1)
-            {
-                return false;
-            }
-            if (growth.layer >= 2)
-            {
-                return true;
-            }
-            return Math.Log10(growth.ToDouble()) > 16.0;
-        }
-
-        private static BigDouble RefineAffordableLevels(
-            in CostShape shape, ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble availableXp, BigDouble estimate)
-        {
-            BigDouble low = BigDouble.Zero;
-            BigDouble high = estimate;
-
-            BigDouble lowCost = BigDouble.Zero;
-            BigDouble highCost = CumulativeCost(in shape, modList, currentMaxQuantity, high);
-            if (highCost <= availableXp)
-            {
-                low = high;
-                lowCost = highCost;
-                while (high < BinarySearchLimit)
-                {
-                    BigDouble next = high * 2;
-                    if (!(next > high))
-                    {
-                        break;
-                    }
-
-                    BigDouble nextCost = CumulativeCost(in shape, modList, currentMaxQuantity, next);
-                    if (BigDouble.IsNaN(nextCost) || nextCost <= lowCost)
-                    {
-                        // BigDouble layer 2+ loses the per-level increase; do not
-                        // double past the first representable cost step.
-                        break;
-                    }
-
-                    high = next;
-                    if (nextCost > availableXp)
-                    {
-                        break;
-                    }
-
-                    low = high;
-                    lowCost = nextCost;
-                }
-            }
-
-            int guard = 0;
-            while (low < high && guard++ < 64)
-            {
-                BigDouble mid = BigDouble.Floor((low + high + 1) / 2);
-                if (!(mid > low))
-                {
-                    break;
-                }
-
-                BigDouble cost = CumulativeCost(in shape, modList, currentMaxQuantity, mid);
-                if (BigDouble.IsNaN(cost) || (cost <= availableXp && cost > lowCost))
-                {
-                    low = mid;
-                    lowCost = cost;
-                }
-                else
-                {
-                    if (cost <= availableXp && cost <= lowCost)
-                    {
-                        break;
-                    }
-                    high = mid - 1;
-                }
-            }
-
-            if (low < 1)
-            {
-                low = BigDouble.One;
-            }
-            return low;
-        }
-
-        private static CostShape AnalyzeShape(ValueModifierList modList, BigDouble currentMaxQuantity)
-        {
-            if (modList?.modifiers == null || modList.modifiers.Count == 0)
-            {
-                return new CostShape(CostShapeKind.Constant, currentMaxQuantity, BigDouble.Zero, BigDouble.Zero);
-            }
-
-            if (modList.exponents != null && modList.exponents.Count == 0 && modList.modifiers.Count == 1)
-            {
-                ValueModifier only = modList.modifiers[0];
-                if (only.type == ValueModifier.ValueModifierType.MultiStacking)
-                {
-                    BigDouble ratio = only.GetRealAdjust();
-                    if (ratio > 1)
-                    {
-                        return new CostShape(CostShapeKind.Geometric, currentMaxQuantity, BigDouble.Zero, ratio);
-                    }
-                }
-            }
-
-            BigDouble c0 = CostForLevels(modList, currentMaxQuantity, BigDouble.Zero);
-            BigDouble c1 = CostForLevels(modList, currentMaxQuantity, BigDouble.One);
-            if (c1 < c0)
-            {
-                return new CostShape(CostShapeKind.Decreasing, c0, BigDouble.Zero, BigDouble.Zero);
-            }
-
-            BigDouble delta = c1 - c0;
-            BigDouble c2 = CostForLevels(modList, currentMaxQuantity, 2);
-            if (delta == 0)
-            {
-                if (c2 == c1)
-                {
-                    return new CostShape(CostShapeKind.Constant, c0, BigDouble.Zero, BigDouble.Zero);
-                }
-                return new CostShape(CostShapeKind.Unsupported, c0, BigDouble.Zero, BigDouble.Zero);
-            }
-
-            if ((c2 - c1) == delta)
-            {
-                return new CostShape(CostShapeKind.Linear, c0, delta, BigDouble.Zero);
-            }
-
-            return new CostShape(CostShapeKind.Unsupported, c0, BigDouble.Zero, BigDouble.Zero);
-        }
-
-        private static BigDouble EstimateAffordableLevels(
-            in CostShape shape, ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble availableXp)
-        {
-            switch (shape.Kind)
-            {
-                case CostShapeKind.Linear:
-                    {
-                        BigDouble half = shape.Delta / 2;
-                        BigDouble b = shape.C0 - half;
-                        BigDouble disc = (b * b) + ((2 * shape.Delta) * availableXp);
-                        if (disc >= 0)
-                        {
-                            BigDouble result = (-b + BigDouble.Sqrt(disc)) / shape.Delta;
-                            if (result > 0)
-                            {
-                                return BigDouble.Floor(result);
-                            }
-                        }
-                        break;
-                    }
-
-                case CostShapeKind.Constant:
-                    if (shape.C0 > 0)
-                    {
-                        return BigDouble.Floor(availableXp / shape.C0);
-                    }
-                    break;
-
-                case CostShapeKind.Geometric:
-                    {
-                        BigDouble inside = 1 + ((availableXp * (shape.Ratio - 1)) / currentMaxQuantity);
-                        if (inside > 1)
-                        {
-                            return BigDouble.Floor(inside.log(shape.Ratio));
-                        }
-                        break;
-                    }
-
-                default:
-                    return EstimateUnsupportedLevels(modList, currentMaxQuantity, availableXp);
-            }
-
-            return EstimateLegacyLevels(modList, currentMaxQuantity, availableXp);
-        }
-
-        private static BigDouble EstimateUnsupportedLevels(
-            ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble availableXp)
-        {
-            BigDouble probe = 1024;
-            BigDouble costProbe = CostForLevels(modList, currentMaxQuantity, probe);
-            BigDouble costNext = CostForLevels(modList, currentMaxQuantity, probe + 1);
-
-            if (costProbe > 0 && costNext > 0)
-            {
-                BigDouble ratio = costNext / costProbe;
-                if (ratio <= 1 + 1e-9)
-                {
-                    return BigDouble.Floor(availableXp / costNext);
-                }
-
-                if (ratio > 1)
-                {
-                    BigDouble inside = 1 + ((availableXp * (ratio - 1)) / costProbe);
-                    if (inside > 1)
-                    {
-                        return BigDouble.Floor(probe + inside.log(ratio));
-                    }
-                }
-            }
-
-            return EstimateLegacyLevels(modList, currentMaxQuantity, availableXp);
-        }
-
-        private static BigDouble EstimateLegacyLevels(
-            ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble availableXp)
-        {
-            if (modList?.modifiers != null && modList.modifiers.Count > 0)
-            {
-                ValueModifier first = modList.modifiers[0];
-                BigDouble adjOne = first.Adjust(1);
-
-                switch (first.type)
-                {
-                    case ValueModifier.ValueModifierType.Raw:
-                    case ValueModifier.ValueModifierType.MultiDiminishing:
-                    case ValueModifier.ValueModifierType.Reduction:
-                        if (adjOne > 0)
-                        {
-                            BigDouble half = 0.5 * adjOne;
-                            BigDouble b = currentMaxQuantity - half;
-                            BigDouble c = -availableXp;
-                            BigDouble disc = (b * b) - ((4 * half) * c);
-                            if (disc >= 0)
-                            {
-                                BigDouble result = (-b + BigDouble.Sqrt(disc)) / (2 * half);
-                                if (result > 0)
-                                {
-                                    return BigDouble.Floor(result);
-                                }
-                            }
-                        }
-                        break;
-
-                    case ValueModifier.ValueModifierType.MultiStacking:
-                    case ValueModifier.ValueModifierType.Exponent:
-                        {
-                            BigDouble ratio = availableXp / currentMaxQuantity;
-                            if (ratio > 1 && adjOne > 1)
-                            {
-                                return BigDouble.Floor(ratio.log(adjOne));
-                            }
-                            break;
-                        }
-                }
-            }
-
-            return BigDouble.Floor(availableXp / currentMaxQuantity);
-        }
-
-        private static BigDouble CumulativeCost(
-            in CostShape shape, ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble levels)
-        {
-            if (levels <= 0)
-            {
-                return BigDouble.Zero;
-            }
-
-            switch (shape.Kind)
-            {
-                case CostShapeKind.Linear:
-                    return (levels * shape.C0) + (shape.Delta * ((levels * (levels - 1)) / 2));
-
-                case CostShapeKind.Constant:
-                    return shape.C0 * levels;
-
-                case CostShapeKind.Geometric:
-                    return currentMaxQuantity * ((BigDouble.Pow(shape.Ratio, levels) - 1) / (shape.Ratio - 1));
-
-                case CostShapeKind.Decreasing:
-                    return BigDouble.MaxValue;
-
-                default:
-                    return TailCumulativeCost(modList, currentMaxQuantity, levels);
-            }
-        }
-
-        private static BigDouble TailCumulativeCost(
-            ValueModifierList modList, BigDouble currentMaxQuantity, BigDouble levels)
-        {
-            if (levels <= 0)
-            {
-                return BigDouble.Zero;
-            }
-
-            BigDouble topIndex = levels - 1;
-            BigDouble total = CostForLevels(modList, currentMaxQuantity, topIndex);
-            if (levels <= 1 || GrowthDominatesTail(modList))
-            {
-                // The next term is already below BE's representable difference;
-                // skip computing the rest of the tail entirely.
-                return total;
-            }
-
-            if (levels > ExactTailLevels)
-            {
-                BigDouble probeLow = CostForLevels(modList, currentMaxQuantity, ExactTailLevels - 1);
-                BigDouble probeHigh = CostForLevels(modList, currentMaxQuantity, ExactTailLevels);
-                if (probeLow > 0 && probeHigh > 0)
-                {
-                    BigDouble ratio = probeHigh / probeLow;
-                    if (ratio > 1 + 1e-9)
-                    {
-                        BigDouble multiplier = ratio / (ratio - 1);
-                        if (multiplier > levels)
-                        {
-                            multiplier = levels;
-                        }
-                        return total * multiplier;
-                    }
-                }
-                return total * levels;
-            }
-
-            BigDouble index = topIndex - 1;
-            int guard = 0;
-
-            while (index >= 0 && guard++ < 2048)
-            {
-                BigDouble term = CostForLevels(modList, currentMaxQuantity, index);
-                if (BigDoubleMath.IsNegligible(term, total))
-                {
-                    break;
-                }
-                total += term;
-                if (total.layer >= 2)
-                {
-                    break;
-                }
-                index -= 1;
-            }
-
-            return total;
-        }
-
-        private static ExponentCostModel GetModel(
-            ValueModifierList modList, BigDouble currentLevel, BigDouble currentMaxQuantity)
-        {
-            ValueModifier stacking = modList.modifiers.First(m => m.type == ValueModifier.ValueModifierType.MultiStacking);
-            ValueModifier exponent = modList.exponents.First(m => m.type == ValueModifier.ValueModifierType.MultiDiminishing);
-            BigDouble stackingValue = stacking.GetRealAdjust();
-            BigDouble exponentValue = exponent.GetRealAdjust();
-            BigDouble logS = stackingValue.log10();
-            BigDouble a = exponentValue * logS;
-            BigDouble bEff = logS + ((2 * a) * currentLevel);
-            BigDouble cEff = currentMaxQuantity.log10();
-            return new ExponentCostModel(a, bEff, cEff);
-        }
-
-        private static BigDouble SolveExponentLevels(in ExponentCostModel model, BigDouble targetLog)
-        {
-            BigDouble c = model.C - targetLog;
-            BigDouble discriminant = (model.B * model.B) - ((4 * model.A) * c);
-            if (discriminant < 0)
-            {
-                return BigDouble.Zero;
-            }
-
-            BigDouble sqrt = BigDouble.Sqrt(discriminant);
-            BigDouble result;
-
-            if (model.B >= 0)
-            {
-                BigDouble denominator = -model.B - sqrt;
-                if (denominator == 0)
-                {
-                    return BigDouble.Zero;
-                }
-                result = (2 * c) / denominator;
-            }
-            else
-            {
-                result = (-model.B + sqrt) / (2 * model.A);
-            }
-
-            if (result < 0)
-            {
-                return BigDouble.Zero;
-            }
-            return BigDouble.Floor(result);
-        }
-
-        private static BigDouble LogCostAtLevel(in ExponentCostModel model, BigDouble d)
-        {
-            return ((model.A * d) * d) + (model.B * d) + model.C;
-        }
-
-        private static BigDouble LogGapAtLevel(in ExponentCostModel model, BigDouble d)
-        {
-            return ((2 * model.A) * d) + model.B - model.A;
-        }
-
-        private static BigDouble TailFactor(BigDouble logGap)
-        {
-            if (logGap >= 16)
-            {
-                return BigDouble.One;
-            }
-
-            BigDouble ratio = BigDouble.Pow(10, logGap);
-            if (ratio > 1)
-            {
-                return ratio / (ratio - 1);
-            }
-            return BigDouble.One;
-        }
-
-        private static BigDouble GetTotalXpRequired(in ExponentCostModel model, BigDouble gainedLevels)
-        {
-            if (gainedLevels <= 0)
-            {
-                return BigDouble.Zero;
-            }
-
-            BigDouble d = gainedLevels - 1;
-            BigDouble logCost = LogCostAtLevel(in model, d);
-            BigDouble total = BigDouble.Pow(10, logCost);
-
-            if (d <= 0)
-            {
-                return total;
-            }
-
-            if (d > ExactTailLevels)
-            {
-                BigDouble gap = LogGapAtLevel(in model, d);
-                return total * TailFactor(gap);
-            }
-
-            int guard = 0;
-
-            while (d > 0 && guard++ < 2048)
-            {
-                BigDouble nextLogCost = LogCostAtLevel(in model, d - 1);
-                BigDouble gap = logCost - nextLogCost;
-                if (gap > 16 || total.layer >= 2)
-                {
-                    // The next term is below representable precision (or BE is
-                    // already saturated at layer 2+). Skip computing it.
-                    break;
-                }
-
-                total += BigDouble.Pow(10, nextLogCost);
-                logCost = nextLogCost;
-                d -= 1;
-            }
-
-            return total;
         }
     }
 }

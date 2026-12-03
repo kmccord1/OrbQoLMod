@@ -1,5 +1,7 @@
 using System;
+using System.Collections.Generic;
 using System.Globalization;
+using System.Reflection.Emit;
 using HarmonyLib;
 
 namespace OrbQoLMod.Patches
@@ -128,6 +130,19 @@ namespace OrbQoLMod.Patches
             return false;
         }
     }
+
+    [HarmonyPatch(typeof(Utils), nameof(Utils.AdjustGeometricMagSequence), [typeof(global::BigDouble), typeof(global::BigDouble), typeof(global::BigDouble), typeof(long)])]
+    public static class Utils_AdjustGeometricMagSequence
+    {
+        [HarmonyTranspiler]
+        public static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions, ILGenerator ilGenerator)
+        {
+            return Transpilers.ReplaceWith(
+                AccessTools.Method(typeof(Utils_Helpers), nameof(Utils_Helpers.AdjustGeometricMagSequence)),
+                ilGenerator);
+        }
+    }
+
     public static class Utils_Helpers
     {
         private static readonly string[] NamedCategories =
@@ -137,6 +152,39 @@ namespace OrbQoLMod.Patches
 
         private const double NamedLogLimit = 36.0;
         private const double FThreshold = 5.0;
+
+        public static global::BigDouble AdjustGeometricMagSequence(global::BigDouble value, global::BigDouble magnitude, global::BigDouble ratio, long softCapOrder)
+        {
+            BigDouble valueNew = BigDoubleBridge.ToNew(value);
+            BigDouble magnitudeNew = BigDoubleBridge.ToNew(magnitude);
+            BigDouble ratioNew = BigDoubleBridge.ToNew(ratio);
+
+            BigDouble capped = BigDouble.Pow(magnitudeNew, softCapOrder);
+            if (valueNew <= capped || IsApproximatelyOne(ratioNew))
+            {
+                return value;
+            }
+
+            BigDouble exponent = valueNew.log(magnitudeNew) - 1 - softCapOrder;
+            BigDouble stepRatio = magnitudeNew * ratioNew;
+            BigDouble result = SumGeometricSequence((capped - capped / magnitudeNew) * stepRatio, stepRatio, exponent) + capped;
+            return BigDoubleBridge.ToOld(result);
+        }
+
+        private static BigDouble SumGeometricSequence(BigDouble first, BigDouble ratio, BigDouble count)
+        {
+            if (ratio == BigDouble.One)
+            {
+                return first * (count + 1);
+            }
+
+            return first * (1 - BigDouble.Pow(ratio, count + 1)) / (1 - ratio);
+        }
+
+        private static bool IsApproximatelyOne(BigDouble value)
+        {
+            return (value - BigDouble.One).abs() < 1e-5;
+        }
 
         public static string FormatBigDouble(BigDouble value, bool space, bool scientific)
         {

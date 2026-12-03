@@ -9,10 +9,10 @@ namespace OrbQoLMod.Patches
         public static void Postfix(UITooltip __instance)
         {
             if (__instance.item is IHasExperienceElement hasExperienceElement
-                && hasExperienceElement.GetExperienceElement() is ExperienceContainer container)
+                && hasExperienceElement.GetExperienceElement() != null)
             {
                 __instance.masteryLevelElement.text =
-                    $"{GlobalVariables.GetMasteryLevelAttr().GetName()} {ExperienceContainer_Helpers.Get(container)}";
+                    $"{GlobalVariables.GetMasteryLevelAttr().GetName()} {Utils.BeautifyNumber(ExperienceContainer_Helpers.GetDisplayLevel(hasExperienceElement.GetExperienceElement()))}";
             }
         }
     }

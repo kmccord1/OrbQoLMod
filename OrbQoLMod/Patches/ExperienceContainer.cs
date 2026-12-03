@@ -1,6 +1,8 @@
-using System;
-using System.Runtime.CompilerServices;
+﻿using System.Runtime.CompilerServices;
 using HarmonyLib;
+using Newtonsoft.Json;
+using Newtonsoft.Json.Linq;
+using OrbQoLMod.CostModels;
 
 namespace OrbQoLMod.Patches
 {
@@ -31,6 +33,30 @@ namespace OrbQoLMod.Patches
 
             Box box = Levels.GetValue(container, static c => new Box { Value = c.currentLevel });
             return box.Value;
+        }
+
+        public static BigDouble GetDisplayLevel(IExperienceElement element)
+        {
+            if (element == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            if (element is ExperienceContainer container)
+            {
+                return Get(container);
+            }
+
+            if (element is IHasExperienceElement hasElement)
+            {
+                IExperienceElement inner = hasElement.GetExperienceElement();
+                if (inner != null && !ReferenceEquals(inner, element))
+                {
+                    return GetDisplayLevel(inner);
+                }
+            }
+
+            return element.GetExperienceLevel();
         }
 
         public static bool AllowsBeyondInt(ExperienceContainer container)
@@ -106,6 +132,73 @@ namespace OrbQoLMod.Patches
             return ComputeRequiredXpAt(container, Get(container));
         }
 
+        private static string Describe(ExperienceContainer container)
+        {
+            string referenceName = null;
+            string referenceType = null;
+            try
+            {
+                referenceName = container.reference?.GetName();
+                referenceType = container.reference?.GetType().Name;
+            }
+            catch
+            {
+                // Tooltip references are optional; fall back to the generic label.
+            }
+
+            if (referenceName == null)
+            {
+                return $"ExperienceContainer(listMode={container.listMode})";
+            }
+
+            return referenceType == null
+                ? $"ExperienceContainer({referenceName}, listMode={container.listMode})"
+                : $"ExperienceContainer({referenceType}:{referenceName}, listMode={container.listMode})";
+        }
+
+        public static void WriteSaveLevel(JsonSaveData result, string key, BigDouble level)
+        {
+            if (result?.obj == null)
+            {
+                return;
+            }
+
+            if (BigDouble.IsNaN(level))
+            {
+                level = BigDouble.Zero;
+            }
+
+            result.obj[key] = level.ToString();
+            result.data = result.obj.ToString(Formatting.None);
+        }
+
+        public static bool TryReadSaveLevel(JObject data, string key, out BigDouble level)
+        {
+            level = BigDouble.Zero;
+            if (data == null)
+            {
+                return false;
+            }
+
+            JToken token = data[key];
+            if (token == null || token.Type == JTokenType.Null)
+            {
+                return false;
+            }
+
+            try
+            {
+                level = BigDouble.Parse(token.ToString());
+            }
+            catch
+            {
+                return false;
+            }
+
+            data[key] = level.ToInt();
+            return true;
+        }
+
         private static void SetLastGained(ExperienceContainer container, BigDouble value)
         {
             if (container == null)
@@ -134,256 +227,110 @@ namespace OrbQoLMod.Patches
             return BigDouble.Zero;
         }
 
-        public static BigDouble CalculateGainedLevelsBig(
-            ExperienceContainer container, ValueModifierList costList)
+        private static BigDouble ConsumeExperience(BigDouble experience, BigDouble cost)
         {
-            BigDouble experience = container.experience;
-            BigDouble currentLevel = Get(container);
-            BigDouble currentReq = costList.MultiplyScalar(currentLevel).Adjust(container.requiredXpBase);
-
-            if (experience < currentReq)
+            BigDouble remainder = BigDoubleMath.SubtractOrKeep(experience, cost);
+            if (remainder == experience && cost > 0
+                && !BigDoubleMath.IsNegligible(cost, experience))
             {
+                // The spend is at the precision limit of the stored XP; leaving it
+                // in place would allow the same XP to be spent again forever.
                 return BigDouble.Zero;
             }
 
-            BigDouble gained = ResourceSO_Helpers.FindAffordableLevels(
-                costList, currentReq, experience, out BigDouble exactCost);
-            if (gained <= 0)
-            {
-                return BigDouble.Zero;
-            }
-
-            if (currentLevel + gained == currentLevel)
-            {
-                container.experience = BigDouble.Zero;
-                container.CacheRequiredXp();
-                container.CacheReadyToLevel();
-                return BigDouble.Zero;
-            }
-
-            BigDouble remainder = BigDoubleMath.SubtractOrKeep(experience, exactCost);
-            container.experience = remainder;
-            SetLevel(container, currentLevel + gained, true);
-            container.CacheReadyToLevel();
-            SetLastGained(container, gained);
-            return gained;
+            return remainder;
         }
 
-        public static int CalculateGainedLevels(
-            ExperienceContainer container, ValueModifierList costList, bool allowBeyondInt)
+        public static BigDouble GainBigLevels(ExperienceContainer container)
         {
-            if (allowBeyondInt && container.modifyReqFunc == null)
+            if (container == null)
             {
-                return CalculateGainedLevelsBig(container, costList).ToInt();
+                return BigDouble.Zero;
+            }
+
+            ScalingModel model = ScalingModel.TryCreateForContainer(container, Describe(container));
+            if (model == null)
+            {
+                return BigDouble.Zero;
             }
 
             BigDouble experience = container.experience;
             BigDouble currentLevel = Get(container);
-            BigDouble startLevel = currentLevel;
-
-            int Finish(int result)
+            if (BigDouble.IsNaN(experience) || BigDouble.IsNaN(currentLevel))
             {
-                if (currentLevel == startLevel)
-                {
-                    container.experience = BigDouble.Zero;
-                    container.CacheRequiredXp();
-                    container.CacheReadyToLevel();
-                    return 0;
-                }
-
-                container.experience = experience;
-                SetLevel(container, currentLevel, allowBeyondInt);
-                container.CacheReadyToLevel();
-                return result;
+                UnityEngine.Debug.LogWarning(
+                    $"[ScalingModel] NaN state for {Describe(container)} level={currentLevel} xp={experience}; skipping gain");
+                return BigDouble.Zero;
             }
 
-            int maxGained;
-            if (allowBeyondInt)
+            ScalingModel.BucketResult result;
+            try
             {
-                maxGained = int.MaxValue;
+                result = model.FindAffordable(currentLevel, experience, experience > 0 ? experience : BigDouble.One);
             }
-            else
+            catch (System.Exception ex)
             {
-                BigDouble room = int.MaxValue - currentLevel;
-                maxGained = room > 0 ? room.ToInt() : 0;
+                UnityEngine.Debug.LogWarning(
+                    $"[ScalingModel] Gain calculation failed for {Describe(container)} " +
+                    $"level={currentLevel} xp={experience} scaling={container.perLevelScaling} " +
+                    $"model={model.Name}: {ex}");
+                return BigDouble.Zero;
             }
 
-            if (maxGained <= 0)
+            if (result.Count <= 0)
             {
-                container.experience = BigDouble.Zero;
-                container.CacheReadyToLevel();
+                return BigDouble.Zero;
+            }
+
+            BigDouble newLevel = currentLevel + result.Count;
+            if (newLevel == currentLevel)
+            {
+                // The level cannot represent this gain (for example +1 at layer 2).
+                return BigDouble.Zero;
+            }
+
+            container.experience = ConsumeExperience(experience, result.Cost);
+            SetLevel(container, newLevel, true);
+            container.CacheReadyToLevel();
+            SetLastGained(container, result.Count);
+            return result.Count;
+        }
+
+        public static int CalculateGainedLevels(ExperienceContainer container, bool allowBeyondInt)
+        {
+            if (container == null)
+            {
                 return 0;
             }
 
-            BigDouble XpAt(BigDouble level)
+            ScalingModel model = ScalingModel.TryCreateForContainer(container, Describe(container));
+            if (model == null)
             {
-                BigDouble raw = costList.MultiplyScalar(level).Adjust(container.requiredXpBase);
-                return container.modifyReqFunc?.Invoke(raw) ?? raw;
+                return 0;
             }
 
-            BigDouble CalculateCumulativeCostCustom(BigDouble start, int levels)
+            BigDouble experience = container.experience;
+            BigDouble currentLevel = Get(container);
+            BigDouble maxCount = experience > 0 ? experience : BigDouble.One;
+
+            ScalingModel.BucketResult result = model.FindAffordable(currentLevel, experience, maxCount);
+            if (result.Count <= 0)
             {
-                if (levels <= 0)
-                {
-                    return BigDouble.Zero;
-                }
-
-                if (levels <= 32)
-                {
-                    BigDouble total = BigDouble.Zero;
-                    for (int i = 0; i < levels; i++)
-                    {
-                        total += XpAt(start + i);
-                    }
-                    return total;
-                }
-
-                BigDouble reqStart = XpAt(start);
-                BigDouble reqEnd = XpAt(start + levels - 1);
-                BigDouble logStart = reqStart.log10();
-                BigDouble logEnd = reqEnd.log10();
-                BigDouble logDiff = logEnd - logStart;
-
-                if (logDiff >= 100.0)
-                {
-                    return reqEnd;
-                }
-
-                BigDouble reqMid = XpAt(start + (levels / 2));
-                BigDouble approxSum = ((BigDouble)levels / 6.0) * (reqStart + (4.0 * reqMid) + reqEnd);
-                return BigDouble.Max(reqEnd, approxSum);
+                return 0;
             }
 
-            int fastCount = 0;
-            while (fastCount < 4 && fastCount < maxGained)
+            BigDouble newLevel = currentLevel + result.Count;
+            if (newLevel == currentLevel)
             {
-                BigDouble cost = XpAt(currentLevel);
-                if (experience < cost)
-                {
-                    break;
-                }
-                experience = BigDoubleMath.SubtractOrKeep(experience, cost);
-                currentLevel += BigDouble.One;
-                fastCount++;
+                // The level cannot represent this gain (for example +1 at layer 2).
+                return 0;
             }
 
-            if (fastCount < 4)
-            {
-                return Finish(fastCount);
-            }
-
-            int remaining = maxGained - fastCount;
-            if (remaining <= 0)
-            {
-                return Finish(fastCount);
-            }
-
-            BigDouble CumulativeXp(int offset, int count)
-            {
-                if (count <= 0)
-                {
-                    return BigDouble.Zero;
-                }
-
-                BigDouble start = currentLevel + offset;
-                BigDouble last = XpAt(start + count - 1);
-
-                if (count == 1 || (container.modifyReqFunc == null && ResourceSO_Helpers.GrowthDominatesTail(costList)))
-                {
-                    return last;
-                }
-
-                BigDouble first = XpAt(start);
-                if (BigDoubleMath.IsNegligible(first, last))
-                {
-                    return last;
-                }
-
-                if (container.modifyReqFunc == null)
-                {
-                    return ResourceSO_Helpers.SumCostRange(costList, container.requiredXpBase, start, count);
-                }
-
-                return CalculateCumulativeCostCustom(start, count);
-            }
-
-            int lo = 0;
-            BigDouble spentAtLo = BigDouble.Zero;
-
-            if (container.modifyReqFunc == null)
-            {
-                int step = 8;
-                while (step > 0)
-                {
-                    int count = Math.Min(step, remaining - lo);
-                    if (count <= 0)
-                    {
-                        break;
-                    }
-
-                    BigDouble rangeXp = CumulativeXp(lo, count);
-                    if (experience >= spentAtLo + rangeXp)
-                    {
-                        spentAtLo += rangeXp;
-                        lo += count;
-                        if (step <= 1073741823)
-                        {
-                            step *= 2;
-                        }
-                    }
-                    else
-                    {
-                        step /= 2;
-                    }
-                }
-            }
-            else
-            {
-                int low = 1;
-                int high = remaining;
-                int bestGained = 0;
-
-                while (low <= high)
-                {
-                    int mid = low + ((high - low) / 2);
-                    BigDouble costForMid = CalculateCumulativeCostCustom(currentLevel, mid);
-
-                    if (costForMid <= experience)
-                    {
-                        bestGained = mid;
-                        low = mid + 1;
-                    }
-                    else
-                    {
-                        high = mid - 1;
-                    }
-                }
-
-                spentAtLo = CalculateCumulativeCostCustom(currentLevel, bestGained);
-                int adjustGuard = 0;
-                while (bestGained > 1 && spentAtLo > experience && adjustGuard++ < 64)
-                {
-                    bestGained--;
-                    spentAtLo = CalculateCumulativeCostCustom(currentLevel, bestGained);
-                }
-                lo = bestGained;
-            }
-
-            experience = BigDoubleMath.SubtractOrKeep(experience, spentAtLo);
-            currentLevel += lo;
-
-            if (lo < remaining)
-            {
-                BigDouble currentReq = XpAt(currentLevel);
-                if (experience >= currentReq)
-                {
-                    experience = BigDoubleMath.SubtractOrKeep(experience, currentReq);
-                    currentLevel += BigDouble.One;
-                    return Finish(fastCount + lo + 1);
-                }
-            }
-
-            return Finish(fastCount + lo);
+            container.experience = ConsumeExperience(experience, result.Cost);
+            SetLevel(container, newLevel, true);
+            container.CacheReadyToLevel();
+            SetLastGained(container, result.Count);
+            return result.Count.ToInt();
         }
     }
 
@@ -438,10 +385,7 @@ namespace OrbQoLMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(ExperienceContainer __instance, ref int __result)
         {
-            ValueModifierList costList = __instance.requiredXpPerLevelList
-                .MultiplyScalarModOnly(__instance.perLevelScaling);
-            __result = ExperienceContainer_Helpers.CalculateGainedLevels(
-                __instance, costList, ExperienceContainer_Helpers.AllowsBeyondInt(__instance));
+            __result = ExperienceContainer_Helpers.GainBigLevels(__instance).ToInt();
             return false;
         }
     }
@@ -452,9 +396,7 @@ namespace OrbQoLMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(ExperienceContainer __instance, ref int __result)
         {
-            ValueModifierList costList = new ValueModifierList(__instance.requiredXpPerLevel);
-            __result = ExperienceContainer_Helpers.CalculateGainedLevels(
-                __instance, costList, ExperienceContainer_Helpers.AllowsBeyondInt(__instance));
+            __result = ExperienceContainer_Helpers.GainBigLevels(__instance).ToInt();
             return false;
         }
     }

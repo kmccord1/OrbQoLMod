@@ -51,6 +51,9 @@ namespace OrbQoLMod.Patches
                 return;
             }
 
+            AudioListener.volume = 0f;
+            AudioListener.pause = true;
+
             Slot = ParseSlot(args);
             if (Slot < 1 || Slot > 8)
             {

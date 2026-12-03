@@ -8,10 +8,10 @@ namespace OrbQoLMod.Patches
         [HarmonyPostfix]
         public static void Postfix(UIExperienceBar __instance)
         {
-            if (__instance.experienceEl is ExperienceContainer container)
+            if (__instance.experienceEl != null)
             {
                 __instance.masteryLevelElement.text =
-                    Utils.BeautifyNumber(ExperienceContainer_Helpers.Get(container));
+                    Utils.BeautifyNumber(ExperienceContainer_Helpers.GetDisplayLevel(__instance.experienceEl));
             }
         }
     }

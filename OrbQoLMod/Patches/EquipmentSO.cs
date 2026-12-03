@@ -1,5 +1,6 @@
 using System;
 using System.Runtime.CompilerServices;
+using System.Linq;
 using HarmonyLib;
 using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
@@ -128,7 +129,7 @@ namespace OrbQoLMod.Patches
             EventLogManager.CreateLogPopup(
                 TooltipNode.ListNode(TooltipNode.CreateReference(__instance), "mastery leveled up!"));
             EventLogManager.CreateLog("Mastered", __instance)
-                .SetExtra("Stage " + oldLevel.ToString() + " -> " + newLevel.ToString());
+                .SetExtra("Stage " + Utils.BeautifyNumber(oldLevel) + " -> " + Utils.BeautifyNumber(newLevel));
 
             return false;
         }
@@ -223,6 +224,103 @@ namespace OrbQoLMod.Patches
         public static void Postfix(EquipmentSO __instance)
         {
             EquipmentSO_Helpers.SetMasteryLevelRaw(__instance, BigDouble.Zero);
+        }
+    }
+
+
+    internal static class EquipmentMastery_Helpers
+    {
+        public static BigDouble GetWorkshopBonus(IntVariable equipment)
+        {
+            if (equipment == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            foreach (PersistentEffectBlock block in equipment.persistentEffectBlocks)
+            {
+                foreach (IPersistentEffectScript script in block.effectScripts)
+                {
+                    if (script is not UpgradeableObject.UpgradeEffectModifier upgrade || upgrade.modifier.type != ValueModifier.ValueModifierType.Raw)
+                    {
+                        continue;
+                    }
+
+                    UpgradeableObject target = upgrade.upgradeableObject;
+                    if (target == null)
+                    {
+                        continue;
+                    }
+
+                    ModifierRecord record = target.GetUpgradeModAccessor(upgrade.ModRef()).modifierRecord;
+                    foreach ((ValueModifier modifier, ModifierRecord.ModifierType type) in record.GetAllModifiersTyped())
+                    {
+                        ITooltipable reference = modifier.GetReference();
+                        if (ReferenceEquals(reference, equipment)
+                            || (reference is IHasGuid hasGuid && hasGuid.GetGuid() == equipment.GetGuid()))
+                        {
+                            return BigDoubleBridge.ToNew(modifier.adjustReal);
+                        }
+                    }
+                }
+            }
+
+            return BigDouble.Zero;
+        }
+        public static void Repair(IntVariable equipment)
+        {
+            if (equipment == null)
+            {
+                return;
+            }
+
+            BigDouble level = BigDoubleBridge.ToNew(equipment.value);
+            if (level <= 1)
+            {
+                return;
+            }
+
+            foreach (PersistentEffectBlock block in equipment.persistentEffectBlocks)
+            {
+                foreach (IPersistentEffectScript script in block.effectScripts)
+                {
+                    if (script is not UpgradeableObject.UpgradeEffectModifier upgrade || upgrade.modifier.type != ValueModifier.ValueModifierType.Raw)
+                    {
+                        continue;
+                    }
+
+                    UpgradeableObject target = upgrade.upgradeableObject;
+                    if (target == null)
+                    {
+                        continue;
+                    }
+
+                    ModifierRecord record = target.GetUpgradeModAccessor(upgrade.ModRef()).modifierRecord;
+                    foreach ((ValueModifier modifier, ModifierRecord.ModifierType type) in record.GetAllModifiersTyped().ToList())
+                    {
+                        ITooltipable reference = modifier.GetReference();
+                        if (ReferenceEquals(reference, equipment)
+                            || (reference is IHasGuid hasGuid && hasGuid.GetGuid() == equipment.GetGuid()))
+                        {
+                            record.Remove(modifier.GetGuid(), type);
+                        }
+                    }
+
+                    ValueModifier bonus = ValueModifier.Raw(equipment.GetGuid(), BigDoubleBridge.ToOld(level * 0.1)).SetReference(equipment);
+                    record.Add(bonus, ModifierRecord.ModifierType.Passive);
+                }
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(GameManager), nameof(GameManager.InitializeGame))]
+    internal static class EquipmentMastery_RepairModifiers
+    {
+        [HarmonyPostfix]
+        [HarmonyPriority(Priority.Last)]
+        private static void Postfix()
+        {
+            EquipmentMastery_Helpers.Repair(Player.GetTotalEquipmentMastery());
         }
     }
 }
