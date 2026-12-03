@@ -1,4 +1,6 @@
+using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
@@ -99,6 +101,69 @@ namespace OrbQoLMod.Patches
                 }
             }
             return worst;
+        }
+
+        public static int GetMaxFireQuantity(ConsumableSO consumable)
+        {
+            if (consumable == null || consumable.IsOnCooldown() || !consumable.HasEnoughUsage() || !consumable.HasEnoughCost())
+            {
+                return 0;
+            }
+
+            int remaining = consumable.GetRemainingQuantity();
+            if (remaining <= 0)
+            {
+                return 0;
+            }
+
+            BigDouble byCost = consumable.consumeCost.IsEmpty()
+                ? BigDouble.MaxValue
+                : BigDoubleBridge.ToNew(consumable.consumeCost.MaximumCostTimes());
+            return Math.Min(remaining, byCost.ToInt());
+        }
+
+        public static int RemoveWeakest(ConsumableSO consumable, int amount)
+        {
+            if (consumable == null || amount <= 0 || consumable.quantity <= 0)
+            {
+                return 0;
+            }
+
+            int remaining = Math.Min(amount, consumable.quantity);
+            int removed = 0;
+            List<ConsumableCount> ordered = consumable.consumableCounts
+                .OrderBy(GetLevel)
+                .ToList();
+
+            foreach (ConsumableCount count in ordered)
+            {
+                if (remaining <= 0)
+                {
+                    break;
+                }
+
+                int take = Math.Min(remaining, count.qa);
+                if (take <= 0)
+                {
+                    continue;
+                }
+
+                count.qa -= take;
+                count.fr = Math.Max(0, count.fr - take);
+                remaining -= take;
+                removed += take;
+                if (count.qa <= 0)
+                {
+                    consumable.consumableCounts.Remove(count);
+                }
+            }
+
+            if (removed > 0)
+            {
+                consumable.quantity = Math.Max(0, consumable.quantity - removed);
+            }
+
+            return removed;
         }
 
         public static bool Gain(ConsumableSO consumable, ScalingInfo scalingInfoIn, int givenAmount, bool isFree)
@@ -205,6 +270,44 @@ namespace OrbQoLMod.Patches
         private static bool Prefix(ConsumableSO __instance, ScalingInfo scalingInfoIn, int givenAmount, bool isFree)
         {
             return ConsumableSO_Helpers.Gain(__instance, scalingInfoIn, givenAmount, isFree);
+        }
+    }
+
+    [HarmonyPatch(typeof(ConsumableSO), nameof(ConsumableSO.SelectAndFire))]
+    internal static class ConsumableSO_SelectAndFire
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(ConsumableSO __instance)
+        {
+            long start = Stopwatch.GetTimestamp();
+            int selection = MultiBuy_Helpers.Selection;
+            int maxAffordable = ConsumableSO_Helpers.GetMaxFireQuantity(__instance);
+            int count = MultiBuy_Helpers.Resolve(maxAffordable);
+
+            if (count > 0)
+            {
+                __instance.consumeCost.Multiply(count).PerformCost();
+                __instance.queuedQuantity += count;
+                Inventory.QueueConsumable(__instance);
+            }
+
+            MultiBuy_Helpers.Record("Consumable.SelectAndFire", selection, count, start);
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ConsumableSO), nameof(ConsumableSO.Discard))]
+    internal static class ConsumableSO_Discard
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(ConsumableSO __instance, int amount)
+        {
+            long start = Stopwatch.GetTimestamp();
+            int selection = MultiBuy_Helpers.Selection;
+            int count = MultiBuy_Helpers.Resolve(__instance.quantity);
+            int removed = ConsumableSO_Helpers.RemoveWeakest(__instance, count);
+            MultiBuy_Helpers.Record("Consumable.Discard", selection, removed, start);
+            return false;
         }
     }
 

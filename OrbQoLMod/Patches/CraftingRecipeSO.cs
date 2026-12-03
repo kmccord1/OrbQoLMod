@@ -15,13 +15,18 @@ namespace OrbQoLMod.Patches
         private const int ExactLevelCount = 64;
         private const int TailTermCount = 24;
 
-        public static global::BigDouble GetMultiBuyQuantity(CraftingRecipeSO recipe, global::BigDouble prevQuantity)
+        public static global::BigDouble GetMaxAffordable(CraftingRecipeSO recipe, global::BigDouble prevQuantity)
         {
-            int multiBuy = GlobalVariables.GetMultiBuy();
             BigDouble max = recipe.useQuantityAsLevel
                 ? GetMaxAffordableLevels(recipe, BigDoubleBridge.ToNew(prevQuantity))
                 : GetMaxAffordableQuantity(recipe.GetCachedBaseCost());
+            return BigDoubleBridge.ToOld(max);
+        }
 
+        public static global::BigDouble GetMultiBuyQuantity(CraftingRecipeSO recipe, global::BigDouble prevQuantity)
+        {
+            int multiBuy = GlobalVariables.GetMultiBuy();
+            BigDouble max = BigDoubleBridge.ToNew(GetMaxAffordable(recipe, prevQuantity));
 
             if (multiBuy <= 1)
             {
