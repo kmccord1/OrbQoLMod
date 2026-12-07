@@ -1,12 +1,13 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using BepInEx;
 using HarmonyLib;
+using OrbQoLMod.CostModels;
 using UnityEngine;
 
-namespace OrbQoLMod.CostModels
+namespace OrbQoLMod.Tests
 {
     internal static class CostAudit
     {
@@ -313,3 +314,5 @@ namespace OrbQoLMod.CostModels
         }
     }
 }
+
+

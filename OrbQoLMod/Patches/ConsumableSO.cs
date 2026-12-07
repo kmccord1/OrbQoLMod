@@ -6,6 +6,8 @@ using System.Runtime.CompilerServices;
 using HarmonyLib;
 using UnityEngine;
 
+using OrbQoLMod.Helpers;
+
 namespace OrbQoLMod.Patches
 {
     using BigDouble = BreakEternity.BigDouble;

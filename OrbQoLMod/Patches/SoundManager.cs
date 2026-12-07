@@ -1,9 +1,10 @@
-﻿using System;
+using System;
 using System.Collections.Concurrent;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
 using UnityEngine;
+using OrbQoLMod.Tests;
 
 namespace OrbQoLMod.Patches
 {
@@ -532,25 +533,3 @@ namespace OrbQoLMod.Patches
         }
     }
 }
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-
-

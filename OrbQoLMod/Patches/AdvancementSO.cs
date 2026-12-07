@@ -1,80 +1,81 @@
-using System.Collections.Generic;
 using HarmonyLib;
 
 namespace OrbQoLMod.Patches
 {
-    [HarmonyPatch(typeof(AdvancementSO), nameof(AdvancementSO.Initialize))]
-    public static class AdvancementSO_Initialize
+    using BigDouble = BreakEternity.BigDouble;
+
+    [HarmonyPatch(
+        typeof(AdvancementSO.AdvancementSaveData),
+        nameof(AdvancementSO.AdvancementSaveData.ApplyTo))]
+    internal static class AdvancementSO_AdvancementSaveData_ApplyTo
     {
         [HarmonyPostfix]
-        public static void Postfix(AdvancementSO __instance)
+        private static void Postfix(AdvancementSO.AdvancementSaveData __instance, AdvancementSO advancement)
         {
-            if (__instance.xpContainer != null)
-            {
-                ExperienceContainer_Helpers.SetLevel(__instance.xpContainer, __instance.levels, true);
-            }
+            ExperienceContainer_Helpers.SetLevel(
+                advancement.xpContainer, BigDoubleBridge.ToNew(advancement.levels), true);
+        }
+    }
+
+    [HarmonyPatch(typeof(AdvancementSO), nameof(AdvancementSO.Initialize))]
+    internal static class AdvancementSO_Initialize
+    {
+        [HarmonyPostfix]
+        private static void Postfix(AdvancementSO __instance)
+        {
+            ExperienceContainer_Helpers.SetLevel(
+                __instance.xpContainer, BigDoubleBridge.ToNew(__instance.levels), true);
         }
     }
 
     [HarmonyPatch(typeof(AdvancementSO), nameof(AdvancementSO.GainLevels))]
-    public static class AdvancementSO_GainLevels
+    internal static class AdvancementSO_GainLevels
     {
-        [HarmonyPostfix]
-        public static void Postfix(AdvancementSO __instance)
+        [HarmonyPrefix]
+        private static bool Prefix(AdvancementSO __instance, BigDouble levelsN)
         {
-            if (__instance.xpContainer != null)
+            if (levelsN <= 0)
             {
-                ExperienceContainer_Helpers.SetLevel(__instance.xpContainer, __instance.levels, true);
+                return false;
             }
+
+            BigDouble before = BigDoubleBridge.ToNew(__instance.levels);
+            __instance.levels = BigDoubleBridge.ToOld(before + levelsN);
+            ExperienceContainer_Helpers.SetLevel(__instance.xpContainer, __instance.levels, true);
+            __instance.ApplyEffects();
+
+            EventLog eventLog = EventLogManager.CreateLog("Leveled up", __instance);
+            eventLog.SetExtra("Level " + Utils.BeautifyNumber(BigDoubleBridge.ToOld(before))
+                + " -> " + Utils.BeautifyNumber(BigDoubleBridge.ToOld(
+                    BigDoubleBridge.ToNew(__instance.levels))));
+            EventLogManager.CreateLogPopup(TooltipNode.ListNode(
+                __instance.CreateTooltipNode(),
+                $"leveled up! ({Utils.BeautifyNumber(BigDoubleBridge.ToOld(before))} -> "
+                + $"{Utils.BeautifyNumber(BigDoubleBridge.ToOld(BigDoubleBridge.ToNew(__instance.levels)))})"));
+            GlobalVariables.GetAdvancementLevelSfx().Play();
+            return false;
         }
     }
 
     [HarmonyPatch(typeof(AdvancementSO), nameof(AdvancementSO.GainXp))]
-    public static class AdvancementSO_GainXp
+    internal static class AdvancementSO_GainXp
     {
         [HarmonyPrefix]
-        public static bool Prefix(AdvancementSO __instance, global::BigDouble xpN)
+        private static bool Prefix(AdvancementSO __instance, BigDouble xpN)
         {
-            if (__instance.xpContainer == null)
+            if (xpN <= 0)
             {
                 return false;
             }
 
             __instance.xpContainer.GainExperience(xpN);
-            if (__instance.xpContainer.IsReadyToLevel())
+            BigDouble gained = ExperienceContainer_Helpers.GainBigLevels(
+                __instance.xpContainer);
+            if (gained > 0)
             {
-                BreakEternity.BigDouble gained =
-                    ExperienceContainer_Helpers.GainBigLevels(__instance.xpContainer);
-                if (gained > 0)
-                {
-                    __instance.GainLevels(gained);
-                }
+                __instance.GainLevels(gained);
             }
-
-            __instance.xp = __instance.xpContainer.GetExperience();
-            return false;
-        }
-    }
-
-    [HarmonyPatch(typeof(AdvancementSO), nameof(AdvancementSO.GetTooltipNodes))]
-    public static class AdvancementSO_GetTooltipNodes
-    {
-        [HarmonyPrefix]
-        public static bool Prefix(AdvancementSO __instance, ref List<TooltipNode> __result)
-        {
-            List<TooltipNode> list = new List<TooltipNode>();
-            string level = Utils.BeautifyNumber(BigDoubleBridge.ToOld(BigDoubleBridge.ToNew(__instance.levels)));
-            list.Add(($"Lv {level} ({Utils.FractionStr(__instance.GetCurrentXp(), __instance.GetRequiredXp())} xp)", GlobalVariables.GetSubColor()));
-            if (__instance.isPersistent)
-            {
-                list.Add(GlobalVariables.GetAttribute("Persistent").CreateNode());
-            }
-            else
-            {
-                list.Add((LocalizationManager.GetString("Permanent", 0), GlobalVariables.GetEmphasisColor()));
-            }
-            list.AddRange(EffectBlock.GetAllTooltipNodes(__instance.advancementEffects, __instance.CreateExecInfo(__instance.GetInstanceScalingInfo(__instance.levels))));
-            __result = list;
+            __instance.xp = BigDoubleBridge.ToOld(__instance.xpContainer.GetExperience());
             return false;
         }
     }

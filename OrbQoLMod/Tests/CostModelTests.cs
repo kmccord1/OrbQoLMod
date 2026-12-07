@@ -1,13 +1,14 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Linq;
 using System.Text;
 using Newtonsoft.Json.Linq;
+using OrbQoLMod.CostModels;
 using OrbQoLMod.Patches;
 using UnityEngine;
 
-namespace OrbQoLMod.CostModels
+namespace OrbQoLMod.Tests
 {
     using BigDouble = BreakEternity.BigDouble;
 
@@ -1384,3 +1385,4 @@ namespace OrbQoLMod.CostModels
         }
     }
 }
+

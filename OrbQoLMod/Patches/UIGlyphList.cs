@@ -3,6 +3,8 @@ using System.Diagnostics;
 using HarmonyLib;
 using Stacked;
 
+using OrbQoLMod.Helpers;
+
 namespace OrbQoLMod.Patches
 {
     [HarmonyPatch(typeof(UIGlyphList), nameof(UIGlyphList.SelectGlyph))]

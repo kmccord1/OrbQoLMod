@@ -239,4 +239,61 @@ namespace OrbQoLMod.Patches
             SpellRecipeSO_LevelHelpers.SetMasteryLevelRaw(__instance, BigDouble.Zero);
         }
     }
+
+    [HarmonyPatch(typeof(SpellRecipeSO), nameof(SpellRecipeSO.GetRealTooltipNodes))]
+    internal static class SpellRecipeSO_GetRealTooltipNodes
+    {
+        [HarmonyPostfix]
+        private static void Postfix(
+            SpellRecipeSO __instance, Spell spell, ref List<TooltipNode> __result)
+        {
+            if (__result == null || spell == null)
+            {
+                return;
+            }
+
+            BigDouble recharge = BigDoubleBridge.ToNew(spell.GetRecharge());
+            if (!(recharge > 0) || !(recharge < 0.01))
+            {
+                return;
+            }
+
+            string oldText = Duration.StylizeAccurateText(
+                spell.GetRechargeProcessor().GetCoreType(),
+                BigDoubleBridge.ToOld(recharge));
+            string newText = Utils.BeautifyNumber(
+                BigDoubleBridge.ToOld(BigDouble.One / recharge)) + "/s";
+            foreach (TooltipNode node in __result)
+            {
+                if (ReplaceNodeText(node, oldText, newText))
+                {
+                    break;
+                }
+            }
+        }
+
+        private static bool ReplaceNodeText(TooltipNode node, string oldText, string newText)
+        {
+            if (node == null || string.IsNullOrEmpty(oldText))
+            {
+                return false;
+            }
+            if (!string.IsNullOrEmpty(node.text) && node.text.Contains(oldText))
+            {
+                node.text = node.text.Replace(oldText, newText);
+                return true;
+            }
+            if (node.children != null)
+            {
+                foreach (TooltipNode child in node.children)
+                {
+                    if (ReplaceNodeText(child, oldText, newText))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+    }
 }

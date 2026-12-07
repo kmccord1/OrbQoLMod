@@ -1,9 +1,9 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Reflection;
 using HarmonyLib;
 using UnityEngine;
 
-namespace OrbQoLMod.Patches
+namespace OrbQoLMod.Tests
 {
     internal static class TestSaveAudio
     {
@@ -106,3 +106,4 @@ namespace OrbQoLMod.Patches
         }
     }
 }
+

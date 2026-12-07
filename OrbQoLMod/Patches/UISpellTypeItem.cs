@@ -1,4 +1,4 @@
-﻿using HarmonyLib;
+using HarmonyLib;
 
 namespace OrbQoLMod.Patches
 {
@@ -16,7 +16,7 @@ namespace OrbQoLMod.Patches
             }
 
             string text = Utils.BeautifyNumber(SpellTypeSO_LevelHelpers.GetTypeLevel(spellType));
-            __instance.levelElement.text = __instance.useLevelText ? "Lv " + text : text;
+            __instance.levelElement.text = text;
         }
     }
 
@@ -32,9 +32,10 @@ namespace OrbQoLMod.Patches
             }
 
             BigDouble level = SpellTypeSO_LevelHelpers.GetTypeLevel(__instance.item);
-            __instance.levelElement.text = "Lv " + (__instance.item.hasNoLevels
+            __instance.levelElement.text = (__instance.item.hasNoLevels
                 ? "--"
                 : Utils.BeautifyNumber(level));
         }
     }
 }
+

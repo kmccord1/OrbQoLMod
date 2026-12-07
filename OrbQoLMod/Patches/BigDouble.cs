@@ -2188,6 +2188,17 @@ using UnityEngine;
         }
 
         public int cmpabs(BigDouble value) {
+            bool layerAInfinity = double.IsInfinity(mag);
+            bool layerBInfinity = double.IsInfinity(value.mag);
+            if (layerAInfinity || layerBInfinity)
+            {
+                if (layerAInfinity && layerBInfinity)
+                {
+                    return 0;
+                }
+                return layerAInfinity ? 1 : -1;
+            }
+
             var layera = mag > 0 ? layer : -layer;
             var layerb = value.mag > 0 ? value.layer : -value.layer;
             if (layera > layerb) {

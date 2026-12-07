@@ -8,12 +8,20 @@ This is a BepInEx 5 plugin for **Orb of Creation**. It uses **HarmonyX** (the Ha
 - The build copies `OrbQoLMod.dll` into `BepInEx/plugins`.
 - `OOC Assets/` is read-only reference data. Never write to it.
 
+## Working rules (read first)
+
+- **Never estimate how long a task will take, and never rush work to "finish up".** Task size is usually overestimated; implement and verify the complete change instead of cutting corners.
+- **BigDouble work must be O(1).** Patches that handle BigDouble values must not loop, recurse, or iterate over any value-derived range, including magnitude, layer (layers can be as large as `1e308`), level, or quantity. Otherwise they become unusable at extreme values. Tie-break priority is accuracy first, performance second, while keeping implementations O(1) wherever possible.
+- **Do not introduce new save fields for BE sidecars** (for example `____BD` or `____BIG` fields). Keep the existing save schema; serialize sidecar values through existing fields/compatible JSON values, never by adding new persistent members to game save data types.
+- **If a large task gets stuck after many changes, do NOT revert or undo it yourself.** Report the blocking issue and ask for help. Leave undoing large changes to the user.
+
 ## Project layout
 
 - `Plugin.cs` — BepInEx entry point. Calls `HarmonyInstance.PatchAll()`, then `BigDoublePatch.InitializeStaticValues()`, then subscribes to scene loading.
-- `Patches/` — one file per patched game type (or feature). All patch classes live in `OrbQoLMod.Patches`.
-- `BigDouble.cs` — the BreakEternity `BigDouble` replacement, LRU cache, forwarders, and serialization patches. This is a large generated compatibility layer; keep the redirect strategy intact when editing.
-- `Utils.cs`, `RatingReport.cs`, `ResourceSO.cs`, etc. — targeted gameplay/QoL patches.
+- `Patches/` — gameplay Harmony patches only: one file per patched game type (or feature). Gameplay patch classes live in `OrbQoLMod.Patches`.
+- `Utils/` — non-patch helpers (`MultiBuy_Helpers` in namespace `OrbQoLMod.Helpers`, `ScalingModel`). If a file contains no Harmony patch, it belongs here, not in `Patches/`.
+- `Tests/` — test-only code, diagnostics, and headless test support (`MultiBuyTests.cs`, `CostModelTests.cs`, `CostAudit.cs`, `TestSaveMode.cs`, `TestSaveAudio.cs`). Test-support patches belong here; do not put gameplay patches here.
+- `Patches/BigDouble.cs` — the BreakEternity `BigDouble` replacement, external-value storage, forwarders, and serialization patches. This is a large generated compatibility layer; keep the redirect strategy intact when editing.
 
 ## Patch naming and file conventions
 
@@ -21,6 +29,8 @@ This is a BepInEx 5 plugin for **Orb of Creation**. It uses **HarmonyX** (the Ha
 - Harmony patch classes are named `<PatchedType>_<PatchedMember>`: `ResourceSO_CheckIfLeveledUp`, `ExperienceContainer_GetGainedLevelsList`, `AdvancementSO_GainLevels`. Constructors use `<PatchedType>_Constructor` or `<PatchedType>_CopyConstructor`.
 - Reusable non-patch logic for a patched type goes in a `<PatchedType>_Helpers` class in that type's patch file. Do not introduce ad-hoc helper class names for patch support code.
 - Keep patches for different game types in their own files. If a feature needs to patch another type, put those patches in that type's file and share state through the relevant `_Helpers` class.
+- Tests go in `Tests/`, named `*Tests.cs` or test-support files. They must not contain production patches.
+- The utility namespace is `OrbQoLMod.Helpers` (not `OrbQoLMod.Utils`) because the game already has a `Utils` type; `using OrbQoLMod.Utils;` would shadow it inside `OrbQoLMod.Patches`.
 
 ## Current patch architecture
 
@@ -33,11 +43,29 @@ double mantissa;
 long exponent;
 ```
 
-`Patches/BigDouble.cs` defines `BreakEternity.BigDouble`, a 16-byte struct with `double mag` and `ulong layerStorage`, plus a merged `LRUCache`. Because a managed type cannot simply be replaced in a loaded assembly, the old type's methods are redirected to the new implementation.
+`Patches/BigDouble.cs` defines `BreakEternity.BigDouble`, which still has the 16-byte ABI shape but is **not a compact self-contained value anymore**. Small/new-format values are stored inline as:
+
+```csharp
+double magBits;
+ulong layerStorage; // tag + sign + layer bits
+```
+
+Very large layers, and any value whose layer exceeds `MAX_LAYER` (`1152921504606846975.0`), are stored as an **external handle**: `layerStorage` becomes `EXTERNAL_MARKER | index`, and the actual value lives in the global `BigDoubleExternals` list as a three-double struct:
+
+```csharp
+internal sealed class BigDoubleExternal
+{
+    public readonly double Sign;
+    public readonly double Mag;
+    public readonly double Layer;
+}
+```
+
+The 16-byte ABI slot is therefore not a compact number for these values: it is a tagged pointer/index into the shared 3-double backing store. Copies copy the handle; external entries are globally deduplicated by `(Sign, Mag, Layer)` and are not freed. Use the `sign`/`mag`/`layer` properties or `ToNew`; do not read the raw `magBits`/`layerStorage` fields as if they were the value. `ToOld`/`ToNew` reinterpret the same 16 bytes, so handles survive the old ABI.
 
 Key pieces:
 
-- `BigDoubleBridge.ToNew(OldBigDouble)` — reinterprets a tagged value, or detects a legacy `(mantissa, exponent)` value and converts it via `Normalize`.
+- `BigDoubleBridge.ToNew(OldBigDouble)` — reinterprets a tagged value (inline or external handle), or detects a legacy `(mantissa, exponent)` value and converts it via `Normalize`.
 - `BigDoubleBridge.ToOld(NewBigDouble)` — reinterprets the new 16-byte layout back into the old struct storage.
 - `BigDoubleForwarders` — exact-signature forwarding methods used as redirect targets. They keep the old parameter/return shape and internally use `ToNew`/`ToOld`.
 - `BigDoubleRedirectPatch` — uses `Transpilers.ReplaceWith` to replace the old `BigDouble` method bodies with matching forwarder bodies.
@@ -47,9 +75,25 @@ Key pieces:
 
 ### New-format tag and legacy values
 
-New values carry a tag in the high bits of `layerStorage` (top two bits `10`). `ToNew` treats tagged values as new-format and untagged 16-byte values as legacy `BigDouble(mantissa, exponent)` values, converting them lazily. This is why old saves and old serialized asset values keep working without rewriting the read-only assets.
+New values carry a tag in the high bits of `layerStorage`:
+
+- `10` — inline new-format value (`magBits` + packed sign/layer).
+- `11` — external handle (`BigDoubleExternals` index).
+
+`ToNew` treats tagged values as new-format and untagged 16-byte values as legacy `BigDouble(mantissa, exponent)` values, converting them lazily. This is why old saves and old serialized asset values keep working without rewriting the read-only assets.
+
+`BigDouble.PositiveInfinity` is represented by infinite `mag` (not by an external layer). Comparisons must keep infinity above all finite multi-layer values; `cmpabs` special-cases infinite magnitudes for that reason. Do not use `BigDouble.MaxValue` as an “unbounded” sentinel: it is only `10^long.MaxValue` (~`ee18.96`). Use `PositiveInfinity` and the overflow-safe helpers below.
 
 `BigDouble(mantissa, exponent)` is intentionally kept compatible with the legacy constructor. New internal construction uses the new-format constructors/factories.
+
+### BigDouble sidecars
+
+`StructureSO`, `ResearchSO`, and `UpgradeSO` keep their game-facing `int`/legacy fields, but the authoritative large values live in `ConditionalWeakTable` sidecars backed by BE `BigDouble` (for example `ResearchSO_LevelHelpers`, `StructureSO_LevelHelpers`, `UpgradeSO_LevelHelpers`). The int fields are mirrors for the game ABI; do not treat them as the source of truth when the sidecar exists.
+
+- Use the `_LevelHelpers` accessors for reading/writing level/quantity/queued state.
+- Save data writes sidecar values as BE strings and restores them after the legacy save object is applied.
+- Extreme values remain BE `BigDouble`; only the game-facing mirror is clamped to `int`.
+
 
 ### Serialization
 
@@ -100,9 +144,11 @@ Most other patches are conventional Harmony prefixes that return `false` to repl
 
 - `AchievementSO` / `ChallengeSO` — tweak achievement/challenge limits in `Initialize`.
 - `ExperienceContainer` — replaces the mastery XP level loop with a bounded/analytic calculation.
-- `ResourceSO.CheckIfLeveledUp` — replaces the repeated level-up loop with a direct formula.
 - `RatingReport` — O(1) trigger-chance calculations and upgraded tooltip display.
 - `ResearchSO.SetLevel` — completes queued research levels together.
+- `ResearchSO` — full BE sidecars for level/queue/self-bonus; O(1) cost model covers per-level modifiers and cost wedges with live modifier order; queue range follows the purchased level (bonus levels are display/effect state, matching the game), uses live leeway, max-investment, requirement modifiers, and nested `OrRequirement`/`AndRequirement` conditions, and floors all percentage/max queue counts so fractional levels are never queued.
+- `ResourceSO.CheckIfLeveledUp` — advancement gain model applies post-level progression-cap modifiers in order; covered for cap multipliers from x0.01 through x1e-300 and xF1e-300.
+- `PlotNodeSO` — bulk guards for size-mod loops so huge expired phase counts cannot freeze the game.
 - `SpellManager.TryLevelAllSpells` — bounds the level-all loop to avoid freezes.
 - `Utils` — number formatting for the new BigDouble representation.
 
@@ -264,7 +310,11 @@ Direct launch (the script wraps this):
 & "<game>\Orb Of Creation.exe" -batchmode -nographics -testsave -logFile <path>
 ```
 
-Options: `-Slot <n>` (default 1), `-Seconds <n>` (default 15, time the loaded save runs), `-VerboseLogs`. The script exits non-zero if READY is not reached, the save is not loaded, the temp save was not written, any log exception is found, or any real `ooc_save_*` file changed.
+Options: `-Slot <n>` (default 1), `-Seconds <n>` (default 0, optional post-READY exercise time), `-ReadyTimeoutSeconds <n>` (default 10), `-SaveTimeoutSeconds <n>` (default 10), `-CloseTimeoutSeconds <n>` (default 10), `-TestTimeoutSeconds <n>` (default 30), `-VerboseLogs`. The script exits non-zero if READY is not reached, the save is not loaded, the temp save was not written, any log exception is found, or any real `ooc_save_*` file changed.
+
+When running the multibuy suite (`OOC_MULTIBUY_TEST=1`), omit `-Seconds`; the script waits for `[MultiBuyTest] DONE`, then requests the temp save and waits for the actual save-complete marker. The suite finishes in about 3.2 seconds of test execution. The script prints lifecycle timings (`launch-to-main`, `main-to-save-loaded`, `launch-to-ready`, `ready-to-test-done`, `ready-to-save-request`, `save-request-to-saved`, `close-request-to-closed`, `total`, `wall`); stage timings are logged as `[MultiBuyTest] stage <name> ms=... total=...` in `BepInEx/LogOutput.log` and echoed under `=== test stage timings ===`. The slowest stages are `accuracy` (~1.7s), `research-scaling-accuracy` (~0.5s), and `echo-power-averages` (~0.65s).
+
+Save time is actual game save work and **varies a lot based on what is in the save** (roughly 2-4+ seconds, sometimes more with large extreme-value state). Do not treat a long `save-request-to-saved` as a hang or as script idle; the script is waiting for the real save-complete marker and verifies the file afterward. Current floor on this machine is roughly 9.4s without tests (boot ~5.2s, load-to-READY ~2.0s, save ~2-4s, close ~0.1s) and ~11-13s with the full multibuy suite.
 
 Markers to look for in `BepInEx/LogOutput.log`:
 

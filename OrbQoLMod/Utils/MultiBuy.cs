@@ -1,7 +1,7 @@
 using System;
 using System.Diagnostics;
 
-namespace OrbQoLMod.Patches
+namespace OrbQoLMod.Helpers
 {
     using BigDouble = BreakEternity.BigDouble;
 
@@ -41,11 +41,45 @@ namespace OrbQoLMod.Patches
 
             if (selection < MaxOption)
             {
-                BigDouble wanted = (maxAffordable * selection / PercentScale).ceil();
+                BigDouble wanted = PercentOfRaw(maxAffordable, selection).ceil();
                 return BigDouble.Min(BigDouble.Max(wanted, BigDouble.One), maxAffordable);
             }
 
             return maxAffordable;
+        }
+
+        private static BigDouble PercentOfRaw(BigDouble value, int percent)
+        {
+            BigDouble scaled = value * percent;
+            if (BigDouble.IsInfinity(scaled) && !BigDouble.IsInfinity(value))
+            {
+                BigDouble logValue = value.log10() + Math.Log10((double)percent / PercentScale);
+                scaled = logValue.pow10();
+                return BigDouble.IsInfinity(scaled) ? value : scaled;
+            }
+            return scaled / PercentScale;
+        }
+
+        public static BigDouble ResolveFloor(BigDouble maxAffordable)
+        {
+            if (!(maxAffordable > 0))
+            {
+                return BigDouble.Zero;
+            }
+
+            BigDouble floored = maxAffordable.floor();
+            int selection = Selection;
+            if (selection <= 1)
+            {
+                return BigDouble.Min(BigDouble.One, floored);
+            }
+
+            if (selection < MaxOption)
+            {
+                BigDouble wanted = PercentOfRaw(maxAffordable, selection).floor();
+                return BigDouble.Min(BigDouble.Max(wanted, BigDouble.Zero), floored);
+            }
+            return floored;
         }
 
         public static int Resolve(int maxAffordable)
@@ -95,24 +129,41 @@ namespace OrbQoLMod.Patches
 
         public static int FindMaxAffordable(int max, Func<int, bool> isAffordable)
         {
-            if (max <= 0)
+            if (max <= 0 || !isAffordable(1))
             {
                 return 0;
             }
 
-            int low = 0;
-            int high = max;
-            while (low < high)
+            int low = 1;
+            int step = 1;
+            while (low < max)
             {
-                int mid = low + (high - low + 1) / 2;
-                if (isAffordable(mid))
+                int next = low > max - step ? max : low + step;
+                if (next == low)
                 {
-                    low = mid;
+                    break;
                 }
-                else
+
+                if (!isAffordable(next))
                 {
-                    high = mid - 1;
+                    int high = next - 1;
+                    while (low < high)
+                    {
+                        int mid = low + (int)(((long)high - low + 1) / 2);
+                        if (isAffordable(mid))
+                        {
+                            low = mid;
+                        }
+                        else
+                        {
+                            high = mid - 1;
+                        }
+                    }
+                    return low;
                 }
+
+                low = next;
+                step = step > max / 2 ? max : step * 2;
             }
             return low;
         }
@@ -129,7 +180,7 @@ namespace OrbQoLMod.Patches
             {
                 cap = int.MaxValue - 1;
             }
-            return (int)Math.Max(cap, queueRoom);
+            return (int)Math.Max(cap, Math.Min(queueRoom, int.MaxValue - 1));
         }
 
         public static void Record(string site, int selection, int count, long startTimestamp)
@@ -170,3 +221,5 @@ namespace OrbQoLMod.Patches
         }
     }
 }
+
+

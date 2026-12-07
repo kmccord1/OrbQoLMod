@@ -2,6 +2,7 @@ using System;
 using System.Collections.Generic;
 using System.Globalization;
 using System.Reflection.Emit;
+using System.Text;
 using HarmonyLib;
 
 namespace OrbQoLMod.Patches
@@ -354,12 +355,37 @@ namespace OrbQoLMod.Patches
         private static string FormatTiny(BigDouble value, bool space, bool scientific)
         {
             double height = ApproxSlog(value);
+            if (double.IsNaN(height) && value.layer < 0)
+            {
+                height = value.layer;
+            }
             if (height <= -FThreshold)
             {
                 return FormatF(height, space, scientific);
             }
+            if (value.layer < 0 && double.IsFinite(value.mag))
+            {
+                // Degenerate negative-layer tiny (for example layer -2 or
+                // layer -3). Formatting it through the normal exponent path
+                // would negate an already-negative log and print a doubled
+                // minus like "e--e-...". Use explicit e-nesting instead.
+                int depth = (int)Math.Min(-value.layer, 64);
+                StringBuilder text = new StringBuilder("e-");
+                for (int i = 1; i < depth; i++)
+                {
+                    text.Append('e');
+                }
+                text.Append(FormatCompactDouble(Math.Abs(value.mag)));
+                return text.ToString();
+            }
 
             BigDouble exponent = -value.log10();
+            if (!(exponent > 0))
+            {
+                // Defensive: never let a non-positive inner exponent through,
+                // which is the other way a doubled minus can appear.
+                exponent = BigDouble.Abs(exponent);
+            }
             return "e-" + FormatBigDouble(exponent, space, scientific);
         }
 

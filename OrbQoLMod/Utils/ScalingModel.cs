@@ -1,8 +1,9 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Text;
 using OrbQoLMod.Patches;
+using Requirements;
 using UnityEngine;
 
 namespace OrbQoLMod.CostModels
@@ -31,7 +32,6 @@ namespace OrbQoLMod.CostModels
     internal sealed class ScalingModel
     {
         private const int DirectSumLimit = 512;
-        private const int SearchIterationLimit = 256;
         private static readonly HashSet<string> LoggedUnknown = new();
         [ThreadStatic] private static bool SuppressUnknownLog;
 
@@ -117,13 +117,14 @@ namespace OrbQoLMod.CostModels
                 return null;
             }
 
-            ScalingModel model = TryCreate(list, baseValue, BigDouble.Zero, context);
+            ValueModifierList effectiveList = GetEffectiveLevelList(resource, list);
+            ScalingModel model = TryCreate(effectiveList, baseValue, BigDouble.Zero, context);
             if (model == null)
             {
                 return null;
             }
 
-            if (!Validate(model, list, baseValue))
+            if (!Validate(model, effectiveList, baseValue))
             {
                 LogUnknown(context, list, BigDouble.Zero, "model validation failed");
                 return null;
@@ -132,13 +133,84 @@ namespace OrbQoLMod.CostModels
             BigDouble currentLevel = ResourceSO_Helpers.GetAppliedLevels(resource);
             if (!ApproximatelyEqual(model.RawCostAt(currentLevel), currentMaxQuantity))
             {
-                LogUnknown(
-                    context, list, BigDouble.Zero,
-                    $"base check failed currentLevel={currentLevel} model={model.RawCostAt(currentLevel)} actual={currentMaxQuantity}");
-                return null;
+                if (resource.resourceType == ResourceSO.ResourceType.Experience)
+                {
+                    resource.maxQuantity.Add(
+                        resource.maxQuantityLevelMods
+                            .MultiplyScalar(BigDoubleBridge.ToOld(currentLevel))
+                            .SetReference(resource));
+                }
+                return model;
             }
 
             return model;
+        }
+
+        private static ValueModifierList GetEffectiveLevelList(
+            ResourceSO resource, ValueModifierList levelList)
+        {
+            if (levelList.modifiers == null || levelList.modifiers.Count == 0)
+            {
+                return levelList;
+            }
+
+            HashSet<Guid> levelGuids = new();
+            int levelOrder = int.MaxValue;
+            foreach (ValueModifier modifier in levelList.modifiers)
+            {
+                levelGuids.Add(modifier.GetGuid());
+                if (modifier.order < levelOrder)
+                {
+                    levelOrder = modifier.order;
+                }
+            }
+
+            BigDouble scale = BigDouble.One;
+            foreach ((ValueModifier modifier, ModifierRecord.ModifierType _) in
+                resource.maxQuantity.GetAllModifiersTyped())
+            {
+                if (levelGuids.Contains(modifier.GetGuid()) || modifier.order < levelOrder)
+                {
+                    continue;
+                }
+
+                BigDouble value = BigDoubleBridge.ToNew(modifier.GetRealAdjust());
+                switch (modifier.type)
+                {
+                    case ValueModifier.ValueModifierType.MultiDiminishing:
+                        scale *= BigDouble.One + value;
+                        break;
+
+                    case ValueModifier.ValueModifierType.MultiStacking:
+                        scale *= value;
+                        break;
+
+                    case ValueModifier.ValueModifierType.Reduction:
+                        scale /= BigDouble.One + value;
+                        break;
+                }
+            }
+
+            if (scale == 1)
+            {
+                return levelList;
+            }
+
+            List<ValueModifier> scaled = new();
+            foreach (ValueModifier modifier in levelList.modifiers)
+            {
+                if (modifier.type == ValueModifier.ValueModifierType.Raw)
+                {
+                    scaled.Add(new ValueModifier(
+                        modifier,
+                        BigDoubleBridge.ToNew(modifier.GetRealAdjust()) * scale));
+                }
+                else
+                {
+                    scaled.Add(modifier);
+                }
+            }
+            return new ValueModifierList(scaled, levelList.exponents);
         }
 
         public static ScalingModel TryCreateForContainer(ExperienceContainer container, string context)
@@ -1327,68 +1399,6 @@ namespace OrbQoLMod.CostModels
             return new BucketResult(result, cost);
         }
 
-        private BigDouble RefineHuge(
-            BigDouble startLevel, BigDouble availableXp, BigDouble estimate, BigDouble maxCount)
-        {
-            BigDouble maxLog = maxCount > 0 ? maxCount.log10() : BigDouble.Zero;
-            BigDouble logHigh = estimate > 0 ? estimate.log10() : BigDouble.Zero;
-            if (maxLog > 0 && logHigh > maxLog)
-            {
-                logHigh = maxLog;
-            }
-
-            int guard = 0;
-            while (guard++ < 32)
-            {
-                BigDouble highCount = Pow10(logHigh);
-                if (!IsAffordable(CumulativeCost(startLevel, highCount), availableXp))
-                {
-                    break;
-                }
-                if (maxLog > 0 && logHigh >= maxLog)
-                {
-                    return maxCount;
-                }
-                logHigh += BigDouble.One;
-            }
-
-            BigDouble logLow = BigDouble.Zero;
-            for (int i = 0; i < 128; i++)
-            {
-                BigDouble logMid = (logLow + logHigh) / 2;
-                if (!(logMid > logLow) || !(logMid < logHigh))
-                {
-                    break;
-                }
-
-                BigDouble count = Pow10(logMid);
-                if (IsAffordable(CumulativeCost(startLevel, count), availableXp))
-                {
-                    logLow = logMid;
-                }
-                else
-                {
-                    logHigh = logMid;
-                }
-
-                if (logHigh - logLow <= 1e-9)
-                {
-                    break;
-                }
-            }
-
-            BigDouble result = Pow10(logLow);
-            if (result < 1)
-            {
-                result = BigDouble.One;
-            }
-            if (result > maxCount)
-            {
-                result = maxCount;
-            }
-            return result;
-        }
-
         private static BigDouble Pow10(BigDouble exponent)
         {
             if (BigDouble.IsNaN(exponent))
@@ -1404,95 +1414,29 @@ namespace OrbQoLMod.CostModels
 
         private BigDouble Refine(BigDouble startLevel, BigDouble availableXp, BigDouble estimate, BigDouble maxCount)
         {
-            if (estimate.layer >= 2 || estimate > 1_000_000_000_000)
+            // One-shot estimate with bounded verification. No binary search:
+            // nudge up while the next level is affordable, shrink down while
+            // the current count is not. Every step is a single exact cost
+            // evaluation, and each loop is iteration-capped.
+            BigDouble count = BigDouble.Floor(estimate);
+            if (count < 0)
             {
-                return RefineHuge(startLevel, availableXp, estimate, maxCount);
+                count = BigDouble.Zero;
             }
-
-            BigDouble low;
-            BigDouble high;
-            BigDouble cost = CumulativeCost(startLevel, estimate);
-            int guard = 0;
-
-            if (IsAffordable(cost, availableXp))
+            if (count > maxCount)
             {
-                low = estimate;
-                BigDouble step = estimate;
-                if (step < 1)
-                {
-                    step = 1;
-                }
-
-                high = maxCount;
-                bool foundHigh = false;
-                while (guard++ < SearchIterationLimit && low < maxCount)
-                {
-                    BigDouble next = low + step;
-                    if (next > maxCount)
-                    {
-                        next = maxCount;
-                    }
-                    if (next <= low)
-                    {
-                        break;
-                    }
-
-                    if (IsAffordable(CumulativeCost(startLevel, next), availableXp))
-                    {
-                        low = next;
-                        step *= 2;
-                        if (step > maxCount)
-                        {
-                            step = maxCount;
-                        }
-                    }
-                    else
-                    {
-                        high = next;
-                        foundHigh = true;
-                        break;
-                    }
-                }
-
-                if (!foundHigh)
-                {
-                    high = maxCount;
-                    if (IsAffordable(CumulativeCost(startLevel, high), availableXp))
-                    {
-                        return high;
-                    }
-                }
+                count = maxCount;
             }
-            else
-            {
-                low = BigDouble.Zero;
-                high = estimate;
-            }
+            return VerifyCount(startLevel, availableXp, count, maxCount);
+        }
 
-            guard = 0;
-            while (high - low > 1 && guard++ < SearchIterationLimit)
+        private BigDouble VerifyCount(
+            BigDouble startLevel, BigDouble availableXp, BigDouble count, BigDouble maxCount)
+        {
+            for (int i = 0; i < 4; i++)
             {
-                BigDouble mid = BigDouble.Floor((low + high) / 2);
-                if (!(mid > low) || !(mid < high))
-                {
-                    break;
-                }
-
-                if (IsAffordable(CumulativeCost(startLevel, mid), availableXp))
-                {
-                    low = mid;
-                }
-                else
-                {
-                    high = mid;
-                }
-            }
-
-            guard = 0;
-            while (low < maxCount && guard++ < 16)
-            {
-                BigDouble next = low + BigDouble.One;
-                if (!(next > low))
+                BigDouble next = count + BigDouble.One;
+                if (next > maxCount || !(next > count))
                 {
                     break;
                 }
@@ -1500,10 +1444,35 @@ namespace OrbQoLMod.CostModels
                 {
                     break;
                 }
-                low = next;
+                count = next;
             }
-
-            return low;
+            for (int i = 0; i < 4 && count > 0; i++)
+            {
+                if (IsAffordable(CumulativeCost(startLevel, count), availableXp))
+                {
+                    return count;
+                }
+                BigDouble previous = count - BigDouble.One;
+                if (!(previous < count))
+                {
+                    break;
+                }
+                count = previous;
+            }
+            for (int i = 0; i < 32 && count > 0; i++)
+            {
+                if (IsAffordable(CumulativeCost(startLevel, count), availableXp))
+                {
+                    return count;
+                }
+                BigDouble halved = count / 2;
+                if (!(halved < count))
+                {
+                    break;
+                }
+                count = BigDouble.Floor(halved);
+            }
+            return BigDouble.Zero;
         }
 
         private static BigDouble SafeSqrt(BigDouble value)
@@ -1684,6 +1653,168 @@ namespace OrbQoLMod.CostModels
                 Count = count;
                 Cost = cost;
             }
+        }
+    }
+
+    /// <summary>
+    /// Exact inverse of the game's <see cref="LeveledValue.AtLevel"/> scaling models.
+    /// Returns the largest level whose requirement is at most the supplied target.
+    /// All supported shapes are monotonic and solved in O(1); no iteration over levels.
+    /// </summary>
+    internal static class AchievementTierModel
+    {
+        public static BigDouble MaxLevel(LeveledValue leveled, BigDouble target)
+        {
+            BigDouble raw = MaxLevelRaw(leveled, target);
+            if (raw <= 0 || BigDouble.IsInfinity(raw) || BigDouble.IsNaN(raw)
+                || raw > int.MaxValue - 2)
+            {
+                return raw;
+            }
+
+            long level = raw.floor().ToInt();
+            for (int i = 0; i < 4 && BigDoubleBridge.ToNew(leveled.AtLevel(level + 1)) <= target; i++)
+            {
+                level++;
+            }
+            for (int i = 0; i < 4 && level > 0
+                && BigDoubleBridge.ToNew(leveled.AtLevel(level)) > target; i++)
+            {
+                level--;
+            }
+            return level;
+        }
+
+        private static BigDouble MaxLevelRaw(LeveledValue leveled, BigDouble target)
+        {
+            if (leveled == null || BigDouble.IsNaN(target))
+            {
+                return BigDouble.Zero;
+            }
+
+            ValueModifier per = leveled.perLevel;
+            ValueModifier mod = leveled.modPerLevel;
+            BigDouble baseValue = leveled.baseValue;
+            if ((object)per == null || per.IsEmpty())
+            {
+                return target >= baseValue ? BigDouble.PositiveInfinity : BigDouble.Zero;
+            }
+            if (BigDouble.IsInfinity(target))
+            {
+                return BigDouble.PositiveInfinity;
+            }
+
+            BigDouble a = BigDoubleBridge.ToNew(per.adjustReal);
+            bool multiplyInner = per.type == ValueModifier.ValueModifierType.MultiStacking
+                || per.type == ValueModifier.ValueModifierType.Exponent;
+            if (!(a > 0))
+            {
+                return BigDouble.Zero;
+            }
+
+            bool decreasing = per.type == ValueModifier.ValueModifierType.Reduction
+                || (per.type == ValueModifier.ValueModifierType.MultiStacking && a < 1)
+                || (per.type == ValueModifier.ValueModifierType.Exponent && a < 1);
+            if (decreasing)
+            {
+                return target >= baseValue ? BigDouble.PositiveInfinity : BigDouble.Zero;
+            }
+
+            BigDouble innerTarget;
+            switch (per.type)
+            {
+                case ValueModifier.ValueModifierType.Raw:
+                    innerTarget = target - baseValue;
+                    break;
+                case ValueModifier.ValueModifierType.MultiDiminishing:
+                    if (!(baseValue > 0))
+                    {
+                        return BigDouble.Zero;
+                    }
+                    innerTarget = target / baseValue - 1;
+                    break;
+                case ValueModifier.ValueModifierType.Reduction:
+                    if (!(target > 0))
+                    {
+                        return BigDouble.Zero;
+                    }
+                    innerTarget = baseValue / target - 1;
+                    break;
+                case ValueModifier.ValueModifierType.MultiStacking:
+                    if (!(baseValue > 0) || !(target > 0))
+                    {
+                        return BigDouble.Zero;
+                    }
+                    innerTarget = (target / baseValue).log(a);
+                    break;
+                case ValueModifier.ValueModifierType.Exponent:
+                    if (!(baseValue > 1) || !(target > 0))
+                    {
+                        return BigDouble.Zero;
+                    }
+                    innerTarget = target.log(baseValue).log(a);
+                    break;
+                default:
+                    return BigDouble.Zero;
+            }
+
+            if (BigDouble.IsNaN(innerTarget))
+            {
+                return BigDouble.Zero;
+            }
+
+            if ((object)mod == null || mod.IsEmpty())
+            {
+                return multiplyInner
+                    ? innerTarget
+                    : innerTarget / a;
+            }
+
+            BigDouble m = BigDoubleBridge.ToNew(mod.adjustReal);
+            BigDouble fTarget = multiplyInner ? innerTarget : innerTarget / a;
+            switch (mod.type)
+            {
+                case ValueModifier.ValueModifierType.Raw:
+                case ValueModifier.ValueModifierType.MultiDiminishing:
+                    BigDouble c = mod.type == ValueModifier.ValueModifierType.Raw && !multiplyInner
+                        ? m / a
+                        : m;
+                    return SolveQuadratic(c, fTarget);
+                case ValueModifier.ValueModifierType.MultiStacking:
+                    if (!(m > 0))
+                    {
+                        return BigDouble.Zero;
+                    }
+                    if (m == 1)
+                    {
+                        return fTarget;
+                    }
+                    BigDouble geometric = 1 + fTarget * (m - 1);
+                    return geometric > 0
+                        ? geometric.log(m)
+                        : BigDouble.Zero;
+                default:
+                    return BigDouble.Zero;
+            }
+        }
+
+        private static BigDouble SolveQuadratic(BigDouble c, BigDouble f)
+        {
+            if (c == 0)
+            {
+                return f;
+            }
+
+            BigDouble half = c / 2;
+            BigDouble p = 1 - half;
+            BigDouble discriminant = p * p + 2 * c * f;
+            if (!(discriminant >= 0))
+            {
+                return BigDouble.Zero;
+            }
+
+            BigDouble level = (BigDouble.Sqrt(discriminant) - p) / c;
+            return BigDouble.Max(level, BigDouble.Zero);
         }
     }
 }

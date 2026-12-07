@@ -1,4 +1,4 @@
-﻿using System;
+using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -42,6 +42,7 @@ namespace OrbQoLMod.Patches
 
             for (int pass = 0; pass < MaxBulkPasses; pass++)
             {
+                __instance.ApplyMaxQuantityFromLevels();
                 maxQuantity = __instance.maxQuantity.GetValue();
                 if (quantity < maxQuantity)
                 {
@@ -159,6 +160,92 @@ namespace OrbQoLMod.Patches
                 __instance.ApplyMaxQuantityFromLevels();
             }
 
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ResourceSO), nameof(ResourceSO.GainInternal))]
+    public static class ResourceSO_GainInternal
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ResourceSO __instance, global::BigDouble amount, bool overflow)
+        {
+            if (__instance.IsExperience() || !__instance.HasMaxQuantity()
+                || (overflow && __instance.canOverflow))
+            {
+                return true;
+            }
+            BigDouble quantity = BigDoubleBridge.ToNew(__instance.quantity);
+            BigDouble max = BigDoubleBridge.ToNew(__instance.maxQuantity.GetValue());
+            BigDouble missing = BigDouble.Max(max - quantity, BigDouble.Zero);
+            __instance.quantity = BigDoubleBridge.ToOld(
+                quantity + BigDouble.Min(BigDoubleBridge.ToNew(amount), missing));
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ResourceSO), nameof(ResourceSO.RegisterGain))]
+    public static class ResourceSO_RegisterGain
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ResourceSO __instance, global::BigDouble amount)
+        {
+            if (__instance.IsExperience() || !__instance.HasMaxQuantity()
+                || amount <= 0)
+            {
+                return true;
+            }
+            BigDouble quantity = BigDoubleBridge.ToNew(__instance.quantity);
+            BigDouble max = BigDoubleBridge.ToNew(__instance.maxQuantity.GetValue());
+            BigDouble gain = BigDouble.Max(
+                BigDouble.Min(max - quantity, BigDoubleBridge.ToNew(amount)), BigDouble.Zero);
+            __instance.lifetimeQuantity = BigDoubleBridge.ToOld(
+                BigDoubleBridge.ToNew(__instance.lifetimeQuantity) + gain);
+            if (!__instance.visible)
+            {
+                __instance.MakeVisible();
+            }
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ResourceSO), nameof(ResourceSO.HasUsageMissing))]
+    public static class ResourceSO_HasUsageMissing
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ResourceSO __instance, global::BigDouble amount, ref bool __result)
+        {
+            if (!__instance.HasMaxQuantity())
+            {
+                __result = false;
+                return false;
+            }
+            BigDouble missing = BigDouble.Max(
+                BigDoubleBridge.ToNew(__instance.maxQuantity.GetValue())
+                    - BigDoubleBridge.ToNew(__instance.quantity),
+                BigDouble.Zero).floor();
+            __result = missing >= BigDoubleBridge.ToNew(amount).floor();
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ResourceSO), nameof(ResourceSO.HasAmount))]
+    public static class ResourceSO_HasAmount
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ResourceSO __instance, global::BigDouble amount, ref bool __result)
+        {
+            if (__instance.bandwidthResource)
+            {
+                return true;
+            }
+            if (GameManager.DEBUG)
+            {
+                __result = true;
+                return false;
+            }
+            __result = BigDoubleBridge.ToNew(__instance.quantity)
+                >= BigDoubleBridge.ToNew(__instance.GetTrueSpend(amount));
             return false;
         }
     }
@@ -493,6 +580,7 @@ namespace OrbQoLMod.Patches
             if (__state != null && __state.HasValue)
             {
                 ResourceSO_Helpers.SetAppliedLevels(__instance, __state.Value);
+                __instance.ApplyMaxQuantityFromLevels();
             }
         }
     }
@@ -506,6 +594,7 @@ namespace OrbQoLMod.Patches
             if (resource != null)
             {
                 ResourceSO_Helpers.SetAppliedLevels(resource, __instance.appliedLevels);
+                resource.ApplyMaxQuantityFromLevels();
             }
         }
     }
@@ -641,7 +730,7 @@ namespace OrbQoLMod.Patches
             }
 
             ScalingModel.BucketResult result = model.FindAffordable(
-                currentLevel, quantity, quantity > 0 ? quantity : BigDouble.One);
+                currentLevel, quantity, BigDouble.MaxValue);
             if (result.Count <= 0)
             {
                 return BigDouble.Zero;

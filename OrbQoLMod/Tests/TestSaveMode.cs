@@ -6,7 +6,7 @@ using BepInEx.Logging;
 using HarmonyLib;
 using UnityEngine;
 
-namespace OrbQoLMod.Patches
+namespace OrbQoLMod.Tests
 {
     /// <summary>
     /// Headless real-save testing support.
@@ -376,3 +376,4 @@ namespace OrbQoLMod.Patches
         }
     }
 }
+

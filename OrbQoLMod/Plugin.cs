@@ -1,10 +1,13 @@
 using System.Collections;
 using System.Diagnostics;
+using System.IO;
 using BepInEx;
 using HarmonyLib;
 using OrbQoLMod.Patches;
 using UnityEngine;
 using UnityEngine.SceneManagement;
+
+using OrbQoLMod.Tests;
 
 namespace OrbQoLMod;
 
@@ -76,11 +79,36 @@ public class Plugin : BaseUnityPlugin
             if (TestSaveMode.TryConsumeSaveRequest())
             {
                 TestSaveMode.Log("save-request received");
-                TestSaveMode.SaveNow();
-                yield return new WaitForSeconds(3f);
-
                 string path = TestSaveMode.GetSavePath(TestSaveMode.Slot);
-                TestSaveMode.Log($"save-complete exists={System.IO.File.Exists(path)}");
+                string tempPath = path + ".tmp";
+                System.DateTime beforeWrite = File.Exists(path)
+                    ? File.GetLastWriteTimeUtc(path)
+                    : System.DateTime.MinValue;
+                TestSaveMode.SaveNow();
+
+                float waited = 0f;
+                while (waited < 5f)
+                {
+                    bool updated = false;
+                    if (File.Exists(path) && !File.Exists(tempPath))
+                    {
+                        try
+                        {
+                            updated = File.GetLastWriteTimeUtc(path) > beforeWrite;
+                        }
+                        catch
+                        {
+                        }
+                    }
+                    if (updated)
+                    {
+                        break;
+                    }
+                    yield return new WaitForSeconds(0.05f);
+                    waited += 0.05f;
+                }
+
+                TestSaveMode.Log($"save-complete exists={File.Exists(path)}");
                 yield break;
             }
 

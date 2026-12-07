@@ -2,8 +2,46 @@ using System;
 using System.Diagnostics;
 using HarmonyLib;
 
+using OrbQoLMod.Helpers;
+
 namespace OrbQoLMod.Patches
 {
+    using BigDouble = BreakEternity.BigDouble;
+
+    [HarmonyPatch(typeof(UICraftingPage), nameof(UICraftingPage.UIStart))]
+    internal static class UICraftingPage_UIStart
+    {
+        [HarmonyPostfix]
+        private static void Postfix(UICraftingPage __instance)
+        {
+            UIValueSelectButton_Helpers.SetBigOnChange(
+                __instance.startingLevelSelector,
+                level =>
+                {
+                    CraftingRecipeTypeSO_LevelHelpers.SetStartingLevel(
+                        __instance.mainCraftType, level);
+                    __instance.craftingRecipeList.ForceRender();
+                });
+        }
+    }
+
+    [HarmonyPatch(typeof(UICraftingPage), nameof(UICraftingPage.UIUpdate))]
+    internal static class UICraftingPage_UIUpdate
+    {
+        [HarmonyPostfix]
+        private static void Postfix(UICraftingPage __instance)
+        {
+            CraftingRecipeTypeSO mainType = __instance.mainCraftType;
+            BigDouble max = CraftingRecipeTypeSO_LevelHelpers.GetMaxStartingLevel(mainType);
+            UIValueSelectButton_Helpers.SetClamp(
+                __instance.startingLevelSelector, BigDouble.One, max);
+            UIValueSelectButton_Helpers.SetValue(
+                __instance.startingLevelSelector,
+                BigDouble.Min(
+                    CraftingRecipeTypeSO_LevelHelpers.GetStartingLevel(mainType), max));
+        }
+    }
+
     [HarmonyPatch(typeof(UICraftingPage), "ContextRecipeClick")]
     internal static class UICraftingPage_ContextRecipeClick
     {

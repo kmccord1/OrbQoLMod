@@ -1,4 +1,4 @@
-﻿using System.Runtime.CompilerServices;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Newtonsoft.Json.Linq;
 
@@ -119,6 +119,63 @@ namespace OrbQoLMod.Patches
             ExperienceContainer_Helpers.WriteSaveLevel(
                 __result, "masteryLevel",
                 PlotNodeSO_LevelHelpers.GetMasteryLevel(__instance));
+            if (__instance.noSizeDisplay && __result?.obj != null)
+            {
+                __result.obj["sizes"] = new JArray();
+                __result.obj["sizeLevel"] = "0";
+                __result.data = __result.obj.ToString(Newtonsoft.Json.Formatting.None);
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(PlotNodeSO), "InitializeSizeMods")]
+    internal static class PlotNodeSO_InitializeSizeMods
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance)
+        {
+            if (!__instance.noSizeDisplay)
+            {
+                return true;
+            }
+
+            __instance.sizeMods?.Clear();
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PlotNodeSO), "ApplySizeLevel")]
+    internal static class PlotNodeSO_ApplySizeLevel
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance)
+        {
+            if (!__instance.noSizeDisplay)
+            {
+                return true;
+            }
+
+            __instance.sizeLevel = 0;
+            __instance.sizeMod.Remove(GlobalValues.instance.druidrySizeLevelMod);
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PlotNodeSO), "GainSizeLevels")]
+    internal static class PlotNodeSO_GainSizeLevels
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance)
+        {
+            if (!__instance.noSizeDisplay)
+            {
+                return true;
+            }
+
+            __instance.sizeLevel = 0;
+            __instance.sizeMods?.Clear();
+            __instance.sizeMod.Remove(GlobalValues.instance.druidrySizeLevelMod);
+            return false;
         }
     }
 
@@ -165,6 +222,12 @@ namespace OrbQoLMod.Patches
         private static void Postfix(PlotNodeSO.PlotNodeSaveData __instance, PlotNodeSO plotNode)
         {
             PlotNodeSO_LevelHelpers.SetMasteryLevelRaw(plotNode, __instance.masteryLevel);
+            if (plotNode != null && plotNode.noSizeDisplay)
+            {
+                plotNode.sizeMods?.Clear();
+                plotNode.sizeLevel = 0;
+                plotNode.sizeMod.Remove(GlobalValues.instance.druidrySizeLevelMod);
+            }
         }
     }
 
@@ -175,6 +238,228 @@ namespace OrbQoLMod.Patches
         private static void Postfix(PlotNodeSO __instance)
         {
             PlotNodeSO_LevelHelpers.SetMasteryLevelRaw(__instance, BigDouble.Zero);
+        }
+    }
+    [HarmonyPatch(typeof(PlotNodeSO), nameof(PlotNodeSO.GetSizeAggregate))]
+    internal static class PlotNodeSO_GetSizeAggregate
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance, ref global::BigDouble __result)
+        {
+            if (__instance.noSizeDisplay)
+            {
+                __result = __instance.sizeMod;
+                return false;
+            }
+
+            int quantity = __instance.GetQuantity();
+            if (quantity == 0)
+            {
+                __result = __instance.sizeMod;
+                return false;
+            }
+
+            System.Collections.Generic.List<global::BigDouble> sizeMods = __instance.sizeMods;
+            int considered = sizeMods == null ? 0 : System.Math.Min(sizeMods.Count, quantity);
+            BigDouble product = BigDouble.One;
+            for (int i = 0; i < considered; i++)
+            {
+                product *= BigDoubleBridge.ToNew(sizeMods[i]);
+            }
+            if (quantity > considered)
+            {
+                product *= BigDouble.Pow(100, quantity - considered);
+            }
+
+            BigDouble aggregate = BigDouble.Pow(product, 1.0 / quantity)
+                * BigDoubleBridge.ToNew(__instance.sizeMod.AsPercent());
+            __result = BigDoubleBridge.ToOld(aggregate);
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PlotNodeSO), "IncrementNaturalGrowth")]
+    internal static class PlotNodeSO_IncrementNaturalGrowth
+    {
+        private const double BulkEventThreshold = 64.0;
+
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance, float deltaTime)
+        {
+            if (!__instance.IsVisible() || !__instance.hasErraticGrowth)
+            {
+                return true;
+            }
+            if (__instance.nextErraticTime <= 0)
+            {
+                __instance.SetupNextErraticTime(init: true);
+            }
+            if (!__instance.spaceUsageCost.HasEnough())
+            {
+                return true;
+            }
+
+            BigDouble speed = BigDoubleBridge.ToNew(__instance.naturalGrowth.AsPercent());
+            BigDouble next = BigDoubleBridge.ToNew(__instance.nextErraticTime);
+            BigDouble current = BigDoubleBridge.ToNew(__instance.currentTime)
+                + BigDoubleBridge.ToNew(deltaTime) * speed;
+            if (!(next > 0) || !(current >= next))
+            {
+                return true;
+            }
+
+            BigDouble events = (current / next).floor();
+            if (events <= BulkEventThreshold)
+            {
+                return true;
+            }
+
+            BigDouble remainder = current - events * next;
+            __instance.currentTime = BigDoubleBridge.ToOld(BigDouble.Max(remainder, BigDouble.Zero));
+
+            double averageRoll = (__instance.erraticGrowthRange.start + __instance.erraticGrowthRange.end) * 0.5;
+            BigDouble average = averageRoll * BigDoubleBridge.ToNew(__instance.naturalGrowthPower.AsPercent());
+            BigDouble total = events * average;
+            int gain = total.ToInt();
+            if (gain > 0)
+            {
+                __instance.erraticQuantity = System.Math.Min(
+                    int.MaxValue, __instance.erraticQuantity + gain);
+                __instance.CreateQuantity(PlotNodeSO.PlotNodePhases.Idle, gain);
+                __instance.logBook.Add(TooltipNode.ListNode(
+                    $"x{gain} Natural", TooltipNode.CreateReference(__instance), "grown"));
+                __instance.effectChannel.Update("natural");
+            }
+            __instance.SetupNextErraticTime();
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PlotNodeSO), nameof(PlotNodeSO.UpdateSizeMods), new[] { typeof(global::BigDouble), typeof(int) })]
+    internal static class PlotNodeSO_UpdateSizeModsAmount
+    {
+        private const int BulkThreshold = 256;
+
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance, global::BigDouble sizeValue, int amount)
+        {
+            if (__instance.noSizeDisplay)
+            {
+                __instance.sizeMods?.Clear();
+                return false;
+            }
+            if (amount <= BulkThreshold)
+            {
+                return true;
+            }
+
+            System.Collections.Generic.List<global::BigDouble> sizeMods = __instance.sizeMods;
+            if (sizeMods == null || sizeMods.Count == 0)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < sizeMods.Count; i++)
+            {
+                sizeMods[i] = sizeValue;
+            }
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PlotNodeSO), nameof(PlotNodeSO.UpdateSizeMods), new[] { typeof(global::BigDouble) })]
+    internal static class PlotNodeSO_UpdateSizeModsSingle
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance)
+        {
+            if (!__instance.noSizeDisplay)
+            {
+                return true;
+            }
+
+            __instance.sizeMods?.Clear();
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PlotNodeSO), nameof(PlotNodeSO.AddSizeMod))]
+    internal static class PlotNodeSO_AddSizeMod
+    {
+        private const int BulkThreshold = 256;
+        private const int MaxBulkEntries = 4096;
+
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance, global::BigDouble mod, int amount)
+        {
+            if (__instance.noSizeDisplay)
+            {
+                __instance.sizeMods?.Clear();
+                return false;
+            }
+            if (amount <= BulkThreshold)
+            {
+                return true;
+            }
+
+            System.Collections.Generic.List<global::BigDouble> sizeMods = __instance.sizeMods;
+            if (sizeMods == null)
+            {
+                return false;
+            }
+
+            int count = System.Math.Min(amount, System.Math.Max(MaxBulkEntries - sizeMods.Count, 0));
+            for (int i = 0; i < count; i++)
+            {
+                sizeMods.Add(mod);
+            }
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PlotNodeSO), nameof(PlotNodeSO.RotateSizeMods))]
+    internal static class PlotNodeSO_RotateSizeMods
+    {
+        private const int BulkThreshold = 256;
+
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance, int times, bool destroy)
+        {
+            if (__instance.noSizeDisplay)
+            {
+                __instance.sizeMods?.Clear();
+                return false;
+            }
+            if (times <= BulkThreshold)
+            {
+                return true;
+            }
+
+            System.Collections.Generic.List<global::BigDouble> sizeMods = __instance.sizeMods;
+            if (sizeMods == null || sizeMods.Count == 0)
+            {
+                return false;
+            }
+
+            if (destroy)
+            {
+                sizeMods.RemoveRange(0, System.Math.Min(times, sizeMods.Count));
+                return false;
+            }
+
+            int rotations = times % sizeMods.Count;
+            if (rotations == 0)
+            {
+                return false;
+            }
+
+            System.Collections.Generic.List<global::BigDouble> rotated = System.Linq.Enumerable.ToList(
+                System.Linq.Enumerable.Concat(
+                    System.Linq.Enumerable.Skip(sizeMods, sizeMods.Count - rotations),
+                    System.Linq.Enumerable.Take(sizeMods, sizeMods.Count - rotations)));
+            sizeMods.Clear();
+            sizeMods.AddRange(rotated);
+            return false;
         }
     }
 }

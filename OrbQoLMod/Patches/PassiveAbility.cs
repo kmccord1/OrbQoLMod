@@ -1,7 +1,5 @@
-using System.Collections.Generic;
-using System.Reflection;
-using System.Reflection.Emit;
 using HarmonyLib;
+using Reaction;
 
 namespace OrbQoLMod.Patches
 {
@@ -9,138 +7,158 @@ namespace OrbQoLMod.Patches
 
     internal static class PassiveAbility_Helpers
     {
-        private sealed class Box
-        {
-            public BigDouble LastTokens;
-        }
-
-        private static readonly System.Runtime.CompilerServices.ConditionalWeakTable<PassiveAbility, Box> LastTokens = new();
-
         public static BigDouble GetWholeTokens(PassiveAbility ability)
         {
             if (ability == null)
             {
                 return BigDouble.Zero;
             }
-
-            BigDouble tokens = BigDoubleBridge.ToNew(ability.GetTokens());
-            BigDouble max = BigDoubleBridge.ToNew(ability.GetMaxTokens());
-            return BigDouble.Min(tokens, max).floor();
+            return BigDouble.Min(
+                BigDoubleBridge.ToNew(ability.tokens),
+                BigDoubleBridge.ToNew(ability.GetMaxTokens())).floor();
         }
 
-        public static BigDouble GetLastTokens(PassiveAbility ability)
+        public static bool CheckTriggerBig(
+            PassiveAbility ability, ReactionTrigger trigger, BigDouble times)
         {
-            return LastTokens.GetValue(ability, static _ => new Box()).LastTokens;
+            if (ability == null || times <= 0)
+            {
+                return false;
+            }
+
+            ScalingInfo scalingInfo = ability.GetScalingInfo();
+            if ((!ability.reference.ignoreReactionCooldown && ability.IsOnCooldown())
+                || !ability.reference.reactionChance.CheckChance(scalingInfo))
+            {
+                return false;
+            }
+
+            ResourceCostList cost = ability.reference.reactionCost.GetCost(scalingInfo)
+                .Multiply(ability.reference.scalingMods.GetCostMod().AsPercent());
+            double tokenCost = ability.reference.ConsumesAllTokens()
+                ? 1.0
+                : ability.reference.reactionTokenCost;
+            bool lacksTokens = tokenCost != 0.0 && tokenCost > ability.tokens;
+            if (!cost.HasEnough() || lacksTokens || !ability.IsValidTrigger(trigger))
+            {
+                return false;
+            }
+
+            BigDouble count = times;
+            if (!cost.IsEmpty())
+            {
+                count = BigDouble.Min(count, cost.MaximumCostTimes());
+            }
+            if (!ability.reference.ConsumesAllTokens() && tokenCost > 0.0)
+            {
+                count = BigDouble.Min(
+                    count, BigDouble.Floor(ability.tokens / tokenCost));
+            }
+            if (count <= 0)
+            {
+                return false;
+            }
+
+            cost.Multiply(count).PerformCost();
+            if (tokenCost > 0.0)
+            {
+                ability.SpendTokens(ability.reference.ConsumesAllTokens()
+                    ? ability.tokens
+                    : BigDoubleBridge.ToNew(tokenCost) * count);
+            }
+
+            ModifierRecord cooldownModifiers = ReactionListener.CollectModifiers(
+                TargetModifierType.Cooldown, ability.reference.reactionListeners, trigger);
+            ModifierRecord powerModifiers = ReactionListener.CollectModifiers(
+                TargetModifierType.Power, ability.reference.reactionListeners, trigger);
+            EnterCooldownBig(ability, cooldownModifiers, powerModifiers, count);
+            return true;
         }
 
-        public static void SetLastTokens(PassiveAbility ability, BigDouble value)
+        private static void EnterCooldownBig(
+            PassiveAbility ability,
+            ModifierRecord cooldownModifiers,
+            ModifierRecord powerModifiers,
+            BigDouble times)
         {
-            LastTokens.GetValue(ability, static _ => new Box()).LastTokens = value;
-        }
-
-        public static global::BigDouble GetPassiveTokenRatio(PassiveAbility ability)
-        {
-            return ability.reference.passiveEffectTokenMod
-                .MultiplyScalar(BigDoubleBridge.ToOld(GetWholeTokens(ability) - ability.reference.minTokenForEffect))
-                .Adjust(1);
-        }
-
-        public static global::BigDouble GetEntryTokenRatio(PassiveAbility ability)
-        {
-            return ability.reference.enterEffectTokenMod
-                .MultiplyScalar(BigDoubleBridge.ToOld(GetWholeTokens(ability) - ability.reference.minTokenForEffect))
-                .Adjust(1);
-        }
-
-        public static global::BigDouble GetExitTokenRatio(PassiveAbility ability)
-        {
-            return ability.reference.exitEffectTokenMod
-                .MultiplyScalar(BigDoubleBridge.ToOld(GetWholeTokens(ability) - ability.reference.minTokenForEffect))
-                .Adjust(1);
+            ScalingInfo scalingInfo = ability.GetScalingInfo().Clone()
+                .SetPower(powerModifiers.Adjust(ability.GetPower()))
+                .SetRatio(BigDoubleBridge.ToOld(times));
+            bool wasOnCooldown = ability.IsOnCooldown();
+            ability.currentCooldown = cooldownModifiers.Adjust(ability.GetCooldown());
+            if (!wasOnCooldown)
+            {
+                ability.EnterCooldownEffects(scalingInfo);
+            }
+            if (ability.reference.expireAttachedStatusEffect
+                && ability.attachedStatusEffect != null)
+            {
+                ability.attachedStatusEffect.Expire();
+            }
+            ability.ChangeTokens(
+                BigDoubleBridge.ToNew(ability.reference.tokensOnEnter.GetValue(scalingInfo))
+                * times);
         }
     }
 
-    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.GetPassiveScalingInfo))]
-    internal static class PassiveAbility_GetPassiveScalingInfo
+    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.GetPassiveTokenRatio))]
+    internal static class PassiveAbility_GetPassiveTokenRatio
     {
         [HarmonyPrefix]
-        private static bool Prefix(PassiveAbility __instance, ref ScalingInfo __result)
+        private static bool Prefix(PassiveAbility __instance, ref global::BigDouble __result)
         {
-            __result = __instance.GetScalingInfo().Clone().SetRatio(PassiveAbility_Helpers.GetPassiveTokenRatio(__instance));
+            __result = BigDoubleBridge.ToOld(__instance.reference.passiveEffectTokenMod
+                .MultiplyScalar(BigDoubleBridge.ToOld(
+                    PassiveAbility_Helpers.GetWholeTokens(__instance)
+                    - __instance.reference.minTokenForEffect))
+                .Adjust(1));
             return false;
         }
     }
 
-    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.SlowIncrement))]
-    internal static class PassiveAbility_SlowIncrement
+    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.GetEntryTokenRatio))]
+    internal static class PassiveAbility_GetEntryTokenRatio
     {
         [HarmonyPrefix]
-        private static bool Prefix(PassiveAbility __instance)
+        private static bool Prefix(PassiveAbility __instance, ref global::BigDouble __result)
         {
-            BigDouble whole = PassiveAbility_Helpers.GetWholeTokens(__instance);
-            if (__instance.effectApplicationObserver.IsUpdated() || whole != PassiveAbility_Helpers.GetLastTokens(__instance))
-            {
-                __instance.ReapplyEffects();
-            }
+            __result = BigDoubleBridge.ToOld(__instance.reference.enterEffectTokenMod
+                .MultiplyScalar(BigDoubleBridge.ToOld(
+                    PassiveAbility_Helpers.GetWholeTokens(__instance)
+                    - __instance.reference.minTokenForEffect))
+                .Adjust(1));
             return false;
         }
     }
 
-    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.ReapplyEffects))]
-    internal static class PassiveAbility_ReapplyEffects
+    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.GetExitTokenRatio))]
+    internal static class PassiveAbility_GetExitTokenRatio
     {
-        [HarmonyPostfix]
-        private static void Postfix(PassiveAbility __instance)
+        [HarmonyPrefix]
+        private static bool Prefix(PassiveAbility __instance, ref global::BigDouble __result)
         {
-            PassiveAbility_Helpers.SetLastTokens(__instance, PassiveAbility_Helpers.GetWholeTokens(__instance));
+            __result = BigDoubleBridge.ToOld(__instance.reference.exitEffectTokenMod
+                .MultiplyScalar(BigDoubleBridge.ToOld(
+                    PassiveAbility_Helpers.GetWholeTokens(__instance)
+                    - __instance.reference.minTokenForEffect))
+                .Adjust(1));
+            return false;
         }
     }
 
-    [HarmonyPatch]
-    internal static class PassiveTokenRatioRedirectPatch
+    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.CheckTrigger))]
+    internal static class PassiveAbility_CheckTrigger
     {
-        private static readonly MethodInfo EntryMethod = AccessTools.Method(typeof(PassiveAbility), "GetEntryTokenRatio");
-        private static readonly MethodInfo ExitMethod = AccessTools.Method(typeof(PassiveAbility), "GetExitTokenRatio");
-
-        private static readonly Dictionary<MethodInfo, MethodInfo> Redirects = new Dictionary<MethodInfo, MethodInfo>
+        [HarmonyPrefix]
+        private static bool Prefix(PassiveAbility __instance, ReactionTrigger reactionTrigger)
         {
-            { EntryMethod, AccessTools.Method(typeof(PassiveAbility_Helpers), nameof(PassiveAbility_Helpers.GetEntryTokenRatio)) },
-            { ExitMethod, AccessTools.Method(typeof(PassiveAbility_Helpers), nameof(PassiveAbility_Helpers.GetExitTokenRatio)) }
-        };
-
-        private static IEnumerable<MethodBase> TargetMethods()
-        {
-            yield return AccessTools.Method(typeof(PassiveAbility), nameof(PassiveAbility.EnterCooldownEffects));
-            yield return AccessTools.Method(typeof(PassiveAbility), nameof(PassiveAbility.ExitCooldownEffects));
-        }
-
-        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
-        {
-            foreach (CodeInstruction instruction in instructions)
+            if (!ReactionTrigger_Helpers.TryGetTimes(reactionTrigger, out BigDouble times))
             {
-                if (instruction.operand is MethodInfo called
-                    && Redirects.TryGetValue(called, out MethodInfo replacement)
-                    && (instruction.opcode == OpCodes.Call || instruction.opcode == OpCodes.Callvirt))
-                {
-                    instruction.opcode = OpCodes.Call;
-                    instruction.operand = replacement;
-                }
-                yield return instruction;
+                return true;
             }
-        }
-    }
 
-    [HarmonyPatch(typeof(UIPassiveAbilityItem), nameof(UIPassiveAbilityItem.RenderContent))]
-    internal static class UIPassiveAbilityItem_RenderContent
-    {
-        [HarmonyPostfix]
-        private static void Postfix(UIPassiveAbilityItem __instance)
-        {
-            if (__instance.stackText != null && __instance.stacksContainer != null && __instance.stacksContainer.gameObject.activeSelf)
-            {
-                BigDouble whole = PassiveAbility_Helpers.GetWholeTokens(__instance.item);
-                __instance.stackText.text = Utils.BeautifyNumber(BigDoubleBridge.ToOld(whole));
-            }
+            PassiveAbility_Helpers.CheckTriggerBig(__instance, reactionTrigger, times);
+            return false;
         }
     }
 }

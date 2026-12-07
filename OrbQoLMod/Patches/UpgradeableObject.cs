@@ -116,15 +116,23 @@ namespace OrbQoLMod.Patches
             return false;
         }
     }
+
+    internal static class UpgradeableObject_Helpers
+    {
+        public static string FormatCostScalingValue(global::BigDouble multiplier)
+        {
+            if (multiplier > 0 && multiplier < 0.001)
+            {
+                return "x1 + " + Utils.BeautifyNumber(multiplier);
+            }
+            if (multiplier >= 0.999 && multiplier < 1.001 && multiplier != 1)
+            {
+                return "x1 + " + Utils.BeautifyNumber(
+                    BigDoubleBridge.ToOld(BigDoubleBridge.ToNew(multiplier)
+                        - BigDouble.One));
+            }
+            return null;
+        }
+    }
+
 }
-
-
-
-
-
-
-
-
-
-
-

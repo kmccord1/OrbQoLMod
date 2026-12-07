@@ -2,6 +2,8 @@ using System;
 using System.Diagnostics;
 using HarmonyLib;
 
+using OrbQoLMod.Helpers;
+
 namespace OrbQoLMod.Patches
 {
     using BigDouble = BreakEternity.BigDouble;

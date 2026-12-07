@@ -6,6 +6,20 @@ namespace OrbQoLMod.Patches
 {
     using BigDouble = BreakEternity.BigDouble;
 
+    internal static class NumberVariable_Helpers
+    {
+        public static void AddBig(NumberVariable variable, BigDouble amount)
+        {
+            if (variable == null || amount == 0)
+            {
+                return;
+            }
+
+            variable.value.Stack(new ValueModifier(
+                ValueModifier.Raw(BigDoubleBridge.ToOld(amount)), variable.GetGuid()));
+        }
+    }
+
     [HarmonyPatch(typeof(NumberVariable), nameof(NumberVariable.GetExecInfo))]
     internal static class NumberVariable_GetExecInfo
     {
@@ -104,6 +118,32 @@ namespace OrbQoLMod.Patches
                 }
             }
             return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(NumberVariable), nameof(NumberVariable.SetValue), new[] { typeof(global::BigDouble) })]
+    internal static class NumberVariable_SetValueBig
+    {
+        [HarmonyPostfix]
+        private static void Postfix(NumberVariable __instance)
+        {
+            if (__instance is IntVariable intVariable)
+            {
+                IntVariable_Helpers.SyncSidecar(intVariable);
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(NumberVariable), nameof(NumberVariable.ClearStackedEffects))]
+    internal static class NumberVariable_ClearStackedEffects
+    {
+        [HarmonyPostfix]
+        private static void Postfix(NumberVariable __instance)
+        {
+            if (__instance is IntVariable intVariable)
+            {
+                IntVariable_Helpers.SyncSidecar(intVariable);
+            }
         }
     }
 }

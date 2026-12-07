@@ -3,7 +3,12 @@ using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
+using UnityEngine;
+
+using OrbQoLMod.Helpers;
+
 
 namespace OrbQoLMod.Patches
 {
@@ -58,6 +63,40 @@ namespace OrbQoLMod.Patches
             }
 
             return BigDoubleBridge.ToOld(BigDoubleBridge.ToNew(GetMultiBuyQuantity(recipe, recipe.GetStartingQuantity())) + starting);
+        }
+
+        private sealed class PurchaseQuantityCache
+        {
+            public int Selection;
+            public BigDouble StartLevel;
+            public float NextUpdate;
+            public BigDouble Quantity;
+        }
+
+        private static readonly ConditionalWeakTable<CraftingRecipeSO, PurchaseQuantityCache>
+            PurchaseQuantityCaches = new();
+
+        public static global::BigDouble GetPurchaseQuantityCached(
+            CraftingRecipeSO recipe, global::BigDouble prevQuantity)
+        {
+            BigDouble previous = BigDoubleBridge.ToNew(prevQuantity).floor();
+            int selection = GlobalVariables.GetMultiBuy();
+            float now = Time.realtimeSinceStartup;
+            PurchaseQuantityCache cache = PurchaseQuantityCaches.GetValue(
+                recipe, static _ => new PurchaseQuantityCache());
+            if (cache.Selection == selection
+                && cache.StartLevel == previous
+                && now < cache.NextUpdate)
+            {
+                return BigDoubleBridge.ToOld(cache.Quantity);
+            }
+
+            cache.Selection = selection;
+            cache.StartLevel = previous;
+            cache.Quantity = BigDoubleBridge.ToNew(
+                GetPurchaseQuantity(recipe, prevQuantity));
+            cache.NextUpdate = now + 0.2f;
+            return BigDoubleBridge.ToOld(cache.Quantity);
         }
 
         public static ResourceCostList GetNextCost(CraftingRecipeSO recipe, global::BigDouble nextQuantity)
@@ -224,7 +263,9 @@ namespace OrbQoLMod.Patches
 
             if (!TryGetCostModel(perLevelModifiers, out BigDouble multiplier, out BigDouble exponent))
             {
-                return BigDouble.Min(maxBase, MaxLevel);
+                return ClampLevels(
+                    baseCost, perLevelModifiers, startLevel,
+                    BigDouble.Min(maxBase, MaxLevel));
             }
 
             BigDouble maxAdditional = BigDouble.MaxValue;
@@ -280,7 +321,9 @@ namespace OrbQoLMod.Patches
 
             if (maxAdditional == BigDouble.MaxValue)
             {
-                return BigDouble.Min(maxBase, MaxLevel);
+                return ClampLevels(
+                    baseCost, perLevelModifiers, startLevel,
+                    BigDouble.Min(maxBase, MaxLevel));
             }
 
             BigDouble result = BigDouble.Max(maxAdditional, 0);
@@ -301,7 +344,53 @@ namespace OrbQoLMod.Patches
                 }
             }
 
-            return result;
+            return ClampLevels(
+                baseCost, perLevelModifiers, startLevel, result);
+        }
+
+        private static BigDouble ClampLevels(
+            ResourceCostList baseCost,
+            ValueModifierList perLevelModifiers,
+            BigDouble startLevel,
+            BigDouble count)
+        {
+            if (count <= 0)
+            {
+                return BigDouble.Zero;
+            }
+
+            if (SumLevels(baseCost, perLevelModifiers, startLevel, count).HasEnough())
+            {
+                return count;
+            }
+
+            BigDouble probe = count;
+            for (int i = 0; i < 8 && probe > 0; i++)
+            {
+                probe -= BigDouble.One;
+                if (probe <= 0)
+                {
+                    return BigDouble.Zero;
+                }
+                if (SumLevels(baseCost, perLevelModifiers, startLevel, probe).HasEnough())
+                {
+                    return probe;
+                }
+            }
+
+            for (int i = 0; i < 16 && probe > 1; i++)
+            {
+                probe = (probe * 0.5).floor();
+                if (probe <= 0)
+                {
+                    return BigDouble.Zero;
+                }
+                if (SumLevels(baseCost, perLevelModifiers, startLevel, probe).HasEnough())
+                {
+                    return probe;
+                }
+            }
+            return BigDouble.Zero;
         }
 
 
@@ -389,6 +478,7 @@ namespace OrbQoLMod.Patches
     {
         private static readonly MethodInfo GetMultiBuyMethod = AccessTools.Method(typeof(CraftingRecipeSO), "GetMultiBuyQuantity");
         private static readonly MethodInfo GetPurchaseMethod = AccessTools.Method(typeof(CraftingRecipeSO), "GetPurchaseQuantity");
+        private static readonly MethodInfo GetPurchaseCachedMethod = AccessTools.Method(typeof(CraftingRecipeSO_Helpers), nameof(CraftingRecipeSO_Helpers.GetPurchaseQuantityCached));
         private static readonly MethodInfo CalcCostValueMethod = AccessTools.Method(typeof(CraftingRecipeSO), "CalcTotalCostValue");
         private static readonly MethodInfo MagnitudeOrderMethod = AccessTools.Method(typeof(CraftingRecipeSO), nameof(CraftingRecipeSO.GetMagnitudeOrder));
 
@@ -411,16 +501,28 @@ namespace OrbQoLMod.Patches
             yield return AccessTools.Method(typeof(CraftingRecipeSO), nameof(CraftingRecipeSO.CalcTimeToComplete));
         }
 
-        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        private static IEnumerable<CodeInstruction> Transpiler(
+            IEnumerable<CodeInstruction> instructions, MethodBase __originalMethod)
         {
+            bool useCached = __originalMethod != null
+                && (__originalMethod.Name == nameof(UICraftingRecipe.CheckPurchaseQuantity)
+                    || __originalMethod.Name == "RenderResourceCost"
+                    || __originalMethod.Name == nameof(UICraftingPage.ContextRecipeInteraction));
             foreach (CodeInstruction instruction in instructions)
             {
                 if (instruction.operand is MethodInfo called
-                    && Redirects.TryGetValue(called, out MethodInfo replacement)
                     && (instruction.opcode == OpCodes.Call || instruction.opcode == OpCodes.Callvirt))
                 {
-                    instruction.opcode = OpCodes.Call;
-                    instruction.operand = replacement;
+                    if (called == GetPurchaseMethod)
+                    {
+                        instruction.opcode = OpCodes.Call;
+                        instruction.operand = useCached ? GetPurchaseCachedMethod : AccessTools.Method(typeof(CraftingRecipeSO_Helpers), nameof(CraftingRecipeSO_Helpers.GetPurchaseQuantity));
+                    }
+                    else if (Redirects.TryGetValue(called, out MethodInfo replacement))
+                    {
+                        instruction.opcode = OpCodes.Call;
+                        instruction.operand = replacement;
+                    }
                 }
 
                 yield return instruction;
@@ -495,6 +597,50 @@ namespace OrbQoLMod.Patches
         {
             __result = CraftingRecipeSO_Helpers.GetTrueScalingInfo(__instance, quantity);
             return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(CraftingRecipeSO), nameof(CraftingRecipeSO.GetStartingQuantity))]
+    internal static class CraftingRecipeSO_GetStartingQuantity
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(CraftingRecipeSO __instance, ref global::BigDouble __result)
+        {
+            CraftingRecipeTypeSO mainType = __instance.GetMainType();
+            if (mainType == null || !mainType.isLevelType)
+            {
+                return true;
+            }
+
+            __result = BigDoubleBridge.ToOld(
+                CraftingRecipeTypeSO_LevelHelpers.GetStartingLevel(mainType));
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(CraftingRecipeSO), nameof(CraftingRecipeSO.PurchaseQuantity))]
+    internal static class CraftingRecipeSO_PurchaseQuantity
+    {
+        [HarmonyPostfix]
+        private static void Postfix(
+            CraftingRecipeSO __instance,
+            global::BigDouble purchasedQuantity,
+            global::BigDouble prevQuantity)
+        {
+            if (purchasedQuantity <= 0)
+            {
+                return;
+            }
+
+            CraftingRecipeTypeSO mainType = __instance.GetMainType();
+            if (mainType == null || !mainType.isLevelType)
+            {
+                return;
+            }
+
+            BigDouble max = BigDoubleBridge.ToNew(purchasedQuantity)
+                + BigDoubleBridge.ToNew(prevQuantity);
+            CraftingRecipeTypeSO_LevelHelpers.SetMaxStartingLevel(mainType, max);
         }
     }
 }

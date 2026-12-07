@@ -24,14 +24,15 @@ namespace OrbQoLMod.Patches
         [HarmonyPrefix]
         public static bool Prefix(ref RatingReport __instance, ref List<global::BigDouble> __result)
         {
-            int count = RatingReport_Helpers.CalculateNumberOfFires(__instance, 0.05f);
+            BigDouble bigCount = RatingReport_Helpers.CalculateNumberOfFiresBig(__instance, 0.05f);
+            int count = bigCount.ToInt();
             if (count <= 0)
             {
                 __result = new List<global::BigDouble>();
                 return false;
             }
 
-            List<global::BigDouble> list = new List<global::BigDouble>(count);
+            List<global::BigDouble> list = new List<global::BigDouble>(Math.Min(count, 11));
             for (int i = 0; i < Math.Min(count, 9); i++)
             {
                 list.Add(RatingReport_Helpers.GetBaseChanceAtTrigger(__instance, i + 1));
@@ -40,13 +41,47 @@ namespace OrbQoLMod.Patches
             if (count >= 10)
             {
                 list.Add(RatingReport_Helpers.GetBaseChanceAtTrigger(__instance, count));
-                list.Add(count);
+                list.Add(bigCount);
             }
 
             __result = list;
             return false;
         }
     }
+    [HarmonyPatch(typeof(RatingReport), nameof(RatingReport.CreateChanceNode))]
+    public static class RatingReport_CreateChanceNode
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ref RatingReport __instance, ref TooltipNode __result)
+        {
+            __result = TooltipNode.ValueText(
+                "Chance:",
+                TooltipNode.Prefix(
+                    Utils.BeautifyNumber(RatingReport_Helpers.GetBaseChanceAtTrigger(__instance, 1)) + "%",
+                    ("(/ " + Utils.BeautifyNumber(__instance.maxValue) + "%)",
+                        new UnityEngine.Color(1f, 1f, 1f, 0.5f))));
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(RatingReport), nameof(RatingReport.CreateRatingString))]
+    public static class RatingReport_CreateRatingString
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(
+            ref RatingReport __instance, global::BigDouble powerPercent, ref string __result)
+        {
+            string forText = Utils.Colorize(" for ", GlobalVariables.GetSubColor());
+            string ratingText = Utils.Colorize(
+                "(" + Utils.BeautifyNumber(__instance.rating) + ")",
+                GlobalVariables.GetSubColor());
+            __result = ratingText + " "
+                + Utils.BeautifyNumber(RatingReport_Helpers.GetBaseChanceAtTrigger(__instance, 1))
+                + "%" + forText + Utils.BeautifyPercent(powerPercent * 100);
+            return false;
+        }
+    }
+
     // clean up rating display
     [HarmonyPatch(typeof(RatingReport), "CreateChanceNodes", [])]
     public static class RatingReport_CreateChanceNodes
@@ -143,9 +178,9 @@ namespace OrbQoLMod.Patches
                 BigDouble cutoffForNext = ratingReport.GetBaseCutoffAtTrigger(nextTrigger);
                 string text3 = Utils.Colorize("x" + nextTrigger, GlobalVariables.GetWarningColor());
 
-                BigDouble penaltyPercent = RatingReport_Helpers.GetPenaltyPercent(ratingReport.penalty);
                 BigDouble maxValue = ratingReport.maxValue;
-                BigDouble maxPossibleChance = maxValue * BigDouble.Pow(penaltyPercent, nextTrigger - 1);
+                BigDouble maxPossibleChance = maxValue * RatingReport_Helpers.GetPenaltyFactor(
+                    ratingReport.penalty, nextTrigger);
                 if (maxPossibleChance < 0.05)
                 {
                     double maxVal = maxValue.ToDouble();
@@ -185,6 +220,43 @@ namespace OrbQoLMod.Patches
             return penalty.AsPenaltyPercent();
         }
 
+        public static BigDouble GetPenaltyLog(BigDouble penalty)
+        {
+            BigDouble epsilon = penalty.AsPercent();
+            if (epsilon <= 0)
+            {
+                return BigDouble.Zero;
+            }
+            BigDouble multiplier = BigDouble.One - epsilon;
+            if (multiplier <= 0)
+            {
+                return BigDouble.NegativeInfinity;
+            }
+            if (epsilon < 0.5)
+            {
+                return -epsilon - epsilon * epsilon / 2;
+            }
+            return multiplier.ln();
+        }
+
+        public static BigDouble GetPenaltyFactor(BigDouble penalty, int triggerCount)
+        {
+            if (triggerCount <= 1)
+            {
+                return BigDouble.One;
+            }
+            BigDouble logMultiplier = GetPenaltyLog(penalty);
+            if (logMultiplier == 0)
+            {
+                return BigDouble.One;
+            }
+            if (BigDouble.IsInfinity(logMultiplier))
+            {
+                return BigDouble.Zero;
+            }
+            return (logMultiplier * (triggerCount - 1)).exp();
+        }
+
         public static BigDouble GetExpandedRatingValue(BigDouble val)
         {
             if (val == 0)
@@ -192,7 +264,14 @@ namespace OrbQoLMod.Patches
                 return BigDouble.Zero;
             }
 
-            return BigDouble.Pow(2, Utils.FindGeometricSequenceN(val, 12f, 1.08f) + 1) * 20f * ((val < 12f) ? ((val + 0f) / 12f) : BigDouble.One);
+            BigDouble sequence = 1 + val * (1.08 - 1) / 12;
+            BigDouble n = sequence.log10() / Math.Log10(1.08) - 1;
+            BigDouble expanded = BigDouble.Pow(2, n + 1) * 20;
+            if (val < 12)
+            {
+                expanded *= val / 12;
+            }
+            return expanded;
         }
 
         public static BigDouble GetBaseCutoffAtTrigger(RatingReport report, int triggerCount)
@@ -229,77 +308,99 @@ namespace OrbQoLMod.Patches
             BigDouble difficulty = report.difficulty;
             BigDouble maxValue = report.maxValue;
             BigDouble triggerScale = BigDouble.Pow(8f, triggerCount - 1);
-            BigDouble chance = Utils.DiminishingReturn(value, difficulty * triggerScale, maxValue * BigDouble.Pow(GetPenaltyPercent(report.penalty), triggerCount - 1));
+            BigDouble chance = Utils.DiminishingReturn(
+                value, difficulty * triggerScale,
+                maxValue * GetPenaltyFactor(report.penalty, triggerCount));
 
             return chance < 0.01 ? BigDouble.Zero : chance;
         }
 
         public static int CalculateNumberOfFires(RatingReport report, float randPerc)
         {
-            if (report.rating <= 0)
-            {
-                return 0;
-            }
-
-            BigDouble baseChanceAtTrigger = report.GetBaseChanceAtTrigger(1);
-            if (randPerc > baseChanceAtTrigger)
-            {
-                return 0;
-            }
-
-            BigDouble expandedRatingValue = GetExpandedRatingValue(report.rating);
-            double num = GetPenaltyPercent(report.penalty).ToDouble();
-            double num2 = report.maxValue.ToDouble();
-            double val = double.MaxValue;
-
-            if (num > 0.0 && num < 1.0 && num2 > 0.0)
-            {
-                double num3 = (double)randPerc / num2;
-                if (num3 <= 1.0)
-                {
-                    val = 1.0 + Math.Log(num3) / Math.Log(num);
-                }
-            }
-
-            double val2 = double.MaxValue;
-            BigDouble difficulty = report.difficulty;
-            BigDouble cutoff = report.cutoff;
-            BigDouble bigDouble = randPerc * difficulty + cutoff * 0.125f;
-
-            if (bigDouble > 0)
-            {
-                BigDouble bigDouble2 = expandedRatingValue / bigDouble;
-                if (bigDouble2 > 1)
-                {
-                    val2 = 1.0 + BigDouble.Log(bigDouble2, 8.0);
-                }
-            }
-            double result = Math.Min(val, val2);
-            if (result >= double.MaxValue)
-            {
-                result = 1.0;
-            }
-
-            // cap by the number of triggers the rating can actually support;
-            // past this the base chance is 0, so no amount of penalty can make it fire
-            double ratingCap = 1.0;
-            if (expandedRatingValue > cutoff)
-            {
-                double logVal = BigDouble.Log(expandedRatingValue / cutoff, 8.0);
-                ratingCap = Math.Ceiling(logVal) + 1.0;
-            }
-            result = Math.Min(result, ratingCap);
-
-            if (double.IsNaN(result) || result < 1.0)
-            {
-                return 1;
-            }
-            if (result >= int.MaxValue)
+            BigDouble fires = CalculateNumberOfFiresBig(report, randPerc);
+            if (fires >= int.MaxValue)
             {
                 return int.MaxValue;
             }
+            return fires.ToInt();
+        }
 
-            return (int)Math.Floor(result); // normally 100 is the hardcap, but thats boring :p
+        public static BigDouble CalculateNumberOfFiresBig(RatingReport report, float randPerc)
+        {
+            if (report.rating <= 0)
+            {
+                return BigDouble.Zero;
+            }
+
+            BigDouble baseChanceAtTrigger = GetBaseChanceAtTrigger(report, 1);
+            if (randPerc > baseChanceAtTrigger)
+            {
+                return BigDouble.Zero;
+            }
+
+            BigDouble expandedRatingValue = GetExpandedRatingValue(report.rating);
+            BigDouble penaltyLog = GetPenaltyLog(report.penalty);
+            BigDouble maxValue = BigDoubleBridge.ToNew(report.maxValue);
+            BigDouble penaltyLimit = BigDouble.PositiveInfinity;
+
+            if (penaltyLog < 0 && maxValue > 0)
+            {
+                BigDouble ratio = BigDoubleBridge.ToNew((double)randPerc) / maxValue;
+                if (ratio > 0 && ratio < 1)
+                {
+                    if (BigDouble.IsInfinity(penaltyLog))
+                    {
+                        penaltyLimit = BigDouble.One;
+                    }
+                    else
+                    {
+                        penaltyLimit = BigDouble.One + ratio.ln() / penaltyLog;
+                    }
+                }
+            }
+
+            BigDouble ratingLimit = BigDouble.PositiveInfinity;
+            BigDouble difficulty = BigDoubleBridge.ToNew(report.difficulty);
+            BigDouble cutoff = BigDoubleBridge.ToNew(report.cutoff);
+            BigDouble denominator = BigDoubleBridge.ToNew((double)randPerc) * difficulty
+                + cutoff * 0.125;
+
+            if (denominator > 0)
+            {
+                BigDouble scaled = expandedRatingValue / denominator;
+                if (scaled > 1)
+                {
+                    ratingLimit = BigDouble.One
+                        + scaled.log10() / Math.Log10(8);
+                }
+            }
+
+            BigDouble ratingCap = BigDouble.One;
+            if (expandedRatingValue > cutoff)
+            {
+                BigDouble logValue = (expandedRatingValue / cutoff).log10()
+                    / Math.Log10(8);
+                ratingCap = logValue.ceil() + 1;
+            }
+
+            BigDouble result = penaltyLimit;
+            if (ratingLimit < result)
+            {
+                result = ratingLimit;
+            }
+            if (ratingCap < result)
+            {
+                result = ratingCap;
+            }
+            if (BigDouble.IsNaN(result) || result < 1)
+            {
+                return BigDouble.One;
+            }
+            if (BigDouble.IsInfinity(result))
+            {
+                return BigDouble.One;
+            }
+            return result.floor();
         }
     }
 }

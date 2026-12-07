@@ -1,13 +1,18 @@
 param(
     [int]$Slot = 1,
-    [int]$Seconds = 15,
+    [int]$Seconds = 0,
     [int]$ReadyTimeoutSeconds = 10,
+    [int]$SaveTimeoutSeconds = 10,
+    [int]$CloseTimeoutSeconds = 10,
+    [int]$TestTimeoutSeconds = 30,
     [string]$GamePath = "C:\Program Files (x86)\Steam\steamapps\common\Orb of Creation",
     [string]$SaveDir = "$env:USERPROFILE\AppData\LocalLow\MarpleGames\Orb Of Creation",
     [switch]$VerboseLogs
 )
 
 $ErrorActionPreference = "Stop"
+$scriptWatch = [System.Diagnostics.Stopwatch]::StartNew()
+$testsEnabled = $env:OOC_MULTIBUY_TEST -eq "1"
 
 function Write-Step([string]$Message) {
     Write-Host "[testsave] $Message"
@@ -62,7 +67,8 @@ function Get-TestProcesses {
         Where-Object { $_.CommandLine -and $_.CommandLine -like "*-testsave*" -and $_.Name -like "Orb Of Creation*" }
 }
 
-function Stop-TestProcesses([datetime]$StartedAt) {
+function Stop-TestProcesses([datetime]$StartedAt, [int]$TimeoutSeconds = 10) {
+    $stopWatch = [System.Diagnostics.Stopwatch]::StartNew()
     foreach ($process in (Get-TestProcesses)) {
         Stop-Process -Id $process.ProcessId -Force -ErrorAction SilentlyContinue
     }
@@ -70,6 +76,17 @@ function Stop-TestProcesses([datetime]$StartedAt) {
     Get-Process UnityCrashHandler64 -ErrorAction SilentlyContinue |
         Where-Object { $_.StartTime -ge $StartedAt } |
         Stop-Process -Force -ErrorAction SilentlyContinue
+
+    $deadline = (Get-Date).AddSeconds($TimeoutSeconds)
+    while ((Get-Date) -lt $deadline) {
+        if (-not (Get-TestProcesses)) {
+            break
+        }
+        Start-Sleep -Milliseconds 50
+    }
+
+    $stopWatch.Stop()
+    return [math]::Round($stopWatch.Elapsed.TotalMilliseconds, 1)
 }
 
 $exePath = Join-Path $GamePath "Orb Of Creation.exe"
@@ -127,45 +144,81 @@ if (Test-Path -LiteralPath $requestPath) {
 }
 
 $startedAt = Get-Date
+$totalWatch = [System.Diagnostics.Stopwatch]::StartNew()
+$launchWatch = $null
+$mainSceneMs = $null
+$saveLoadedMs = $null
+$readyMs = $null
+$testDoneMs = $null
+$saveRequestMs = $null
+$saveCompleteMs = $null
+$closeMs = $null
 $process = $null
 $ready = $false
+$testsFinished = $false
 $failedMarker = $false
 $gameWasRunning = $true
 
 try {
     Write-Step "launching headless test (temp saves enabled)"
+    $launchWatch = [System.Diagnostics.Stopwatch]::StartNew()
     $process = Start-Process -FilePath $exePath -ArgumentList $arguments -WorkingDirectory $GamePath -PassThru
 
     $deadline = (Get-Date).AddSeconds($ReadyTimeoutSeconds)
-    $nextProcessCheck = Get-Date
     while ((Get-Date) -lt $deadline) {
         if (Test-Path -LiteralPath $bepInExLog) {
             $logText = Get-Content -LiteralPath $bepInExLog -Raw -ErrorAction SilentlyContinue
-            if ($logText -and $logText.Contains("[TestSave] READY")) {
-                $ready = $true
-                break
-            }
-            if ($logText -and $logText.Contains("[TestSave] ERROR")) {
-                $failedMarker = $true
-                break
+            if ($logText) {
+                if ($null -eq $mainSceneMs -and $logText.Contains("[TestSave] scene-loaded=Main")) {
+                    $mainSceneMs = $launchWatch.Elapsed.TotalMilliseconds
+                }
+                if ($null -eq $saveLoadedMs -and $logText.Contains("[TestSave] save-loaded=True")) {
+                    $saveLoadedMs = $launchWatch.Elapsed.TotalMilliseconds
+                }
+                if ($logText.Contains("[TestSave] READY")) {
+                    $readyMs = $launchWatch.Elapsed.TotalMilliseconds
+                    $ready = $true
+                    break
+                }
+                if ($logText.Contains("[TestSave] ERROR")) {
+                    $failedMarker = $true
+                    break
+                }
             }
         }
 
-        if ((Get-Date) -ge $nextProcessCheck) {
-            if (-not (Get-TestProcesses)) {
-                break
-            }
-            $nextProcessCheck = (Get-Date).AddSeconds(1)
+        if ($process -and $process.HasExited) {
+            break
         }
 
-        Start-Sleep -Milliseconds 100
+        Start-Sleep -Milliseconds 50
     }
 
     if ($ready) {
+        if ($testsEnabled) {
+            $testDeadline = (Get-Date).AddSeconds($TestTimeoutSeconds)
+            while ((Get-Date) -lt $testDeadline) {
+                if (Test-Path -LiteralPath $bepInExLog) {
+                    $logText = Get-Content -LiteralPath $bepInExLog -Raw -ErrorAction SilentlyContinue
+                    if ($logText -and $logText.Contains("[MultiBuyTest] DONE")) {
+                        $testDoneMs = $launchWatch.Elapsed.TotalMilliseconds
+                        $testsFinished = $true
+                        break
+                    }
+                }
+                if ($process -and $process.HasExited) {
+                    break
+                }
+                Start-Sleep -Milliseconds 50
+            }
+            if (-not $testsFinished) {
+                Write-Step "test suite did not report [MultiBuyTest] DONE before the save request"
+            }
+        }
+
         Write-Step "READY; exercising the loaded save for $Seconds second(s), then saving to temp"
-        $exerciseSeconds = [Math]::Max(0, $Seconds - 2)
-        if ($exerciseSeconds -gt 0) {
-            Start-Sleep -Seconds $exerciseSeconds
+        if ($Seconds -gt 0) {
+            Start-Sleep -Seconds $Seconds
         }
 
         if (Test-Path -LiteralPath $tempSavePath) {
@@ -175,27 +228,32 @@ try {
             New-Item -ItemType Directory -Path $tempDir | Out-Null
         }
 
+        $saveRequestMs = $launchWatch.Elapsed.TotalMilliseconds
         New-Item -ItemType File -Path $requestPath -Force | Out-Null
         Write-Step "requested temp save"
 
-        $saveDeadline = (Get-Date).AddSeconds(10)
+        $saveDeadline = (Get-Date).AddSeconds($SaveTimeoutSeconds)
         while ((Get-Date) -lt $saveDeadline) {
             if (Test-Path -LiteralPath $bepInExLog) {
                 $logText = Get-Content -LiteralPath $bepInExLog -Raw -ErrorAction SilentlyContinue
                 if ($logText -and $logText.Contains("[TestSave] save-complete")) {
+                    $saveCompleteMs = $launchWatch.Elapsed.TotalMilliseconds
                     break
                 }
             }
-            Start-Sleep -Milliseconds 250
+            if ($process -and $process.HasExited) {
+                break
+            }
+            Start-Sleep -Milliseconds 50
         }
 
-        Start-Sleep -Seconds 1
-        $gameWasRunning = @(Get-TestProcesses).Count -gt 0
+        $process.Refresh()
+        $gameWasRunning = $process -and -not $process.HasExited
     }
 }
 finally {
-    Stop-TestProcesses $startedAt
-    Start-Sleep -Seconds 1
+    $closeMs = Stop-TestProcesses $startedAt $CloseTimeoutSeconds
+    $totalWatch.Stop()
 }
 
 $after = Get-SaveSnapshot $SaveDir
@@ -241,6 +299,9 @@ if (-not $ready) {
         $problems.Add("READY was not reached within $ReadyTimeoutSeconds seconds")
     }
 }
+if ($testsEnabled -and $ready -and -not $testsFinished) {
+    $problems.Add("the multibuy suite did not finish before the save request")
+}
 if ($ready -and -not $saveLoaded) {
     $problems.Add("the save was not loaded (save-loaded=True not found)")
 }
@@ -267,6 +328,31 @@ else {
 }
 
 Write-Host ""
+Write-Host "=== timings ==="
+function Format-Ms($value) {
+    if ($null -eq $value) { return "n/a" }
+    return ("{0:F1}" -f [double]$value)
+}
+Write-Step ("launch-to-main-ms=" + (Format-Ms $mainSceneMs))
+Write-Step ("main-to-save-loaded-ms=" + (Format-Ms $(if ($null -ne $mainSceneMs -and $null -ne $saveLoadedMs) { $saveLoadedMs - $mainSceneMs } else { $null })))
+Write-Step ("launch-to-ready-ms=" + (Format-Ms $readyMs))
+Write-Step ("ready-to-test-done-ms=" + (Format-Ms $(if ($null -ne $readyMs -and $null -ne $testDoneMs) { $testDoneMs - $readyMs } else { $null })))
+Write-Step ("ready-to-save-request-ms=" + (Format-Ms $(if ($null -ne $readyMs -and $null -ne $saveRequestMs) { $saveRequestMs - $readyMs } else { $null })))
+Write-Step ("save-request-to-saved-ms=" + (Format-Ms $(if ($null -ne $saveRequestMs -and $null -ne $saveCompleteMs) { $saveCompleteMs - $saveRequestMs } else { $null })))
+Write-Step ("close-request-to-closed-ms=" + (Format-Ms $closeMs))
+Write-Step ("total-ms=" + (Format-Ms $totalWatch.Elapsed.TotalMilliseconds))
+
+$stageLines = @()
+if ($bepInExText) {
+    $stageLines = ($bepInExText -split "`r?`n") | Where-Object { $_ -match "\[MultiBuyTest\] (stage|DONE)" }
+}
+if ($stageLines.Count -gt 0) {
+    Write-Host ""
+    Write-Host "=== test stage timings ==="
+    $stageLines | ForEach-Object { Write-Host $_ }
+}
+
+Write-Host ""
 Write-Host "=== real save verification ==="
 Write-Step "files checked: $($before.Count)"
 Write-Step "content/timestamp changes: $($saveChanges.Count)"
@@ -279,6 +365,7 @@ if (Test-Path -LiteralPath $tempSavePath) {
 else {
     Write-Step "temp save missing"
 }
+Write-Step ("wall-ms=" + (Format-Ms $scriptWatch.Elapsed.TotalMilliseconds))
 
 if ($problems.Count -eq 0) {
     Write-Host ""
