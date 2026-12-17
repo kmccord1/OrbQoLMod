@@ -1,4 +1,5 @@
-﻿using System.Runtime.CompilerServices;
+﻿using System;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Newtonsoft.Json.Linq;
 
@@ -38,10 +39,6 @@ namespace OrbQoLMod.Patches
             {
                 value = BigDouble.Zero;
             }
-            else if (BigDouble.IsInfinity(value))
-            {
-                value = value > 0 ? BigDouble.MaxValue : BigDouble.MinValue;
-            }
 
             LevelBox box = Levels.GetValue(element, static _ => new LevelBox());
             box.Value = value;
@@ -69,6 +66,24 @@ namespace OrbQoLMod.Patches
             }
 
             HarvestElementSO_LevelHelpers.SyncFromContainer(__instance);
+        }
+    }
+
+    [HarmonyPatch(typeof(HarvestElementSO), nameof(HarvestElementSO.AddInstances))]
+    internal static class HarvestElementSO_AddInstances
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(
+            HarvestElementSO __instance, Guid guid, global::BigDouble value)
+        {
+            BigDouble amount = BigDoubleBridge.ToNew(value);
+            __instance.instances.Add(ValueModifier.Raw(guid, BigDoubleBridge.ToOld(amount)));
+            __instance.CalculateRate();
+            __instance.ToggleEffects();
+            BigDouble total = BigDoubleBridge.ToNew(__instance.instances.GetValue());
+            __instance.usageCost.Multiply(BigDoubleBridge.ToOld(total))
+                .PerformUsage(__instance.GetGuid());
+            return false;
         }
     }
 

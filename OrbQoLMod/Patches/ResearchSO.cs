@@ -308,10 +308,6 @@ namespace OrbQoLMod.Patches
             {
                 return BigDouble.Zero;
             }
-            if (BigDouble.IsInfinity(value))
-            {
-                return value > 0 ? BigDouble.MaxValue : BigDouble.Zero;
-            }
             return BigDouble.Max(value, BigDouble.Zero);
         }
     }
@@ -409,6 +405,45 @@ namespace OrbQoLMod.Patches
 
                 default:
                     return BigDouble.Zero;
+            }
+        }
+
+        public bool TryGetLinearCoefficients(
+            BigDouble priceStart,
+            BigDouble currentOwned,
+            out BigDouble first,
+            out BigDouble slope)
+        {
+            first = BigDouble.Zero;
+            slope = BigDouble.Zero;
+            switch (kind)
+            {
+                case ModelKind.Constant:
+                    first = priceStart;
+                    return true;
+
+                case ModelKind.Arithmetic:
+                    {
+                        BigDouble priceAdd = rawAdditive ? adjust : priceStart * adjust;
+                        if (priceAdd < 0)
+                        {
+                            return false;
+                        }
+                        first = priceStart + priceAdd * currentOwned;
+                        slope = priceAdd;
+                        return true;
+                    }
+
+                case ModelKind.Geometric:
+                    if (adjust == 1)
+                    {
+                        first = priceStart;
+                        return true;
+                    }
+                    return false;
+
+                default:
+                    return false;
             }
         }
 
@@ -512,7 +547,7 @@ namespace OrbQoLMod.Patches
             {
                 return;
             }
-            UnityEngine.Debug.LogWarning(
+            ModLogger.Warn(
                 $"[ResearchCost] Unsupported per-level modifier for {label}: type={modifier.type} adjust={modifier.GetRealAdjust()}");
         }
     }
@@ -607,23 +642,49 @@ namespace OrbQoLMod.Patches
             BigDouble startLevel = ResearchSO_LevelHelpers.Add(
                 ResearchSO_LevelHelpers.GetPurchasedLevels(research),
                 ResearchSO_LevelHelpers.GetQueuedLevels(research));
-            BigDouble levelCap = BigDouble.PositiveInfinity;
-            if (research.HasMaxLevel())
+            return GetQueueCount(
+                research, startLevel, GetQueueLevelCap(research, startLevel));
+        }
+
+        public static BigDouble GetQueueLevelCap(ResearchSO research, BigDouble startLevel)
+        {
+            if (research == null)
             {
-                levelCap = ResearchSO_LevelHelpers.GetArtificialMaxLevel(research) - startLevel;
+                return BigDouble.Zero;
             }
-            if (!(levelCap > 0))
+            return research.HasMaxLevel()
+                ? BigDoubleMath.SubtractOrKeep(research.maxLevel, startLevel)
+                : BigDouble.PositiveInfinity;
+        }
+
+        public static BigDouble GetQueueCount(
+            ResearchSO research, BigDouble startLevel, BigDouble levelCap)
+        {
+            if (research == null || !(levelCap > 0))
             {
                 return BigDouble.Zero;
             }
 
-            BigDouble maxAffordable = GetMaxAffordableByCost(
-                research, startLevel, levelCap);
-            BigDouble wanted = MultiBuy_Helpers.ResolveFloor(maxAffordable);
-            BigDouble range = GetMaxWithinDevelopRange(research, startLevel, levelCap);
-            return BigDouble.Max(
-                BigDouble.Min(BigDouble.Min(wanted, range), levelCap).floor(),
-                BigDouble.Zero);
+            BigDouble affordable = BigDouble.Min(
+                GetMaxAffordableByCost(research, startLevel, levelCap),
+                levelCap).floor();
+            BigDouble range = BigDouble.Min(
+                GetMaxWithinDevelopRange(research, startLevel, levelCap),
+                levelCap).floor();
+            if (!(affordable > 0) || !(range > 0))
+            {
+                return BigDouble.Zero;
+            }
+
+            BigDouble selected = MultiBuy_Helpers.ResolveFloor(affordable);
+            selected = BigDouble.Max(
+                BigDouble.Min(selected, range).floor(), BigDouble.Zero);
+            if (!(selected > 0))
+            {
+                return BigDouble.Zero;
+            }
+
+            return selected;
         }
 
         public static ResourceCostList GetBatchNetCost(
@@ -633,13 +694,7 @@ namespace OrbQoLMod.Patches
             {
                 return new ResourceCostList();
             }
-            BigDouble endTotal = currentTotal + count;
-            ResourceCostList endCost = GetBatchDevelopmentCostBig(
-                research, BigDouble.Zero, endTotal);
-            ResourceCostList startCost = currentTotal > 0
-                ? GetBatchDevelopmentCostBig(research, BigDouble.Zero, currentTotal)
-                : new ResourceCostList();
-            return LevelableCost_Helpers.Subtract(endCost, startCost);
+            return GetBatchDevelopmentCostBig(research, currentTotal, count);
         }
         public static BigDouble GetMaxAffordableByCost(
             ResearchSO research, BigDouble startLevel, BigDouble cap)
@@ -651,6 +706,15 @@ namespace OrbQoLMod.Patches
 
             if (research.researchCost == null || research.researchCost.costs.Count == 0)
             {
+                if (research.researchCostWedges != null
+                    && research.researchCostWedges.Count > 0)
+                {
+                    BigDouble wedgeResult = TryGetCombinedLinearMax(
+                        research, startLevel, cap, out BigDouble combinedWedges)
+                        ? combinedWedges
+                        : GetWedgeMaxCount(research, startLevel, cap);
+                    return ClampAffordable(research, startLevel, cap, wedgeResult);
+                }
                 return cap;
             }
 
@@ -663,7 +727,7 @@ namespace OrbQoLMod.Patches
 
             if (TryGetCombinedLinearMax(research, startLevel, cap, out BigDouble combinedLinear))
             {
-                return combinedLinear;
+                return ClampAffordable(research, startLevel, cap, combinedLinear);
             }
 
             BigDouble min = cap;
@@ -708,16 +772,24 @@ namespace OrbQoLMod.Patches
                 min = BigDouble.Min(min, GetWedgeMaxCount(research, startLevel, min));
             }
 
-            return BigDouble.Max(min, BigDouble.Zero);
+            return ClampAffordable(
+                research, startLevel, cap, BigDouble.Max(min, BigDouble.Zero));
+        }
+
+        private sealed class LinearContribution
+        {
+            public BigDouble First;
+            public BigDouble Slope;
+            public BigDouble Active;
         }
 
         private static bool TryGetCombinedLinearMax(
             ResearchSO research, BigDouble startLevel, BigDouble cap, out BigDouble result)
         {
             result = BigDouble.Zero;
-            if (research.researchCostWedges == null || research.researchCostWedges.Count == 0)
+            if (research == null || cap <= 0)
             {
-                return false;
+                return true;
             }
 
             ResearchSO_CostModel baseModel = GetResearchSO_CostModel(research);
@@ -725,74 +797,461 @@ namespace OrbQoLMod.Patches
             {
                 return false;
             }
-            foreach (ResourceCostWedge wedge in research.researchCostWedges)
+
+            var wedges = new List<(ResourceCostWedge Wedge, ResearchSO_CostModel Model)>();
+            if (research.researchCostWedges != null)
             {
-                if (wedge == null || wedge.costList == null || wedge.costList.costs.Count == 0)
+                foreach (ResourceCostWedge wedge in research.researchCostWedges)
                 {
-                    continue;
-                }
-                ResearchSO_CostModel wedgeModel = ResearchSO_CostModel.Create(
-                    wedge.perLevelMod, research.GetName() + " wedge");
-                if (wedgeModel == null || !wedgeModel.IsLinear)
-                {
-                    return false;
+                    if (wedge == null
+                        || wedge.costList == null
+                        || wedge.costList.costs.Count == 0)
+                    {
+                        continue;
+                    }
+                    ResearchSO_CostModel wedgeModel = ResearchSO_CostModel.Create(
+                        wedge.perLevelMod, research.GetName() + " wedge");
+                    if (wedgeModel == null || !wedgeModel.IsLinear)
+                    {
+                        return false;
+                    }
+                    wedges.Add((wedge, wedgeModel));
                 }
             }
 
-            ResourceCostList one = GetBatchDevelopmentCostBig(research, startLevel, BigDouble.One);
-            ResourceCostList two = GetBatchDevelopmentCostBig(research, startLevel, BigDouble.Two);
-            if (one.costs.Count == 0 || two.costs.Count == 0)
+            var contributions = new Dictionary<ResourceSO, List<LinearContribution>>();
+            if (research.researchCost != null)
             {
-                return false;
+                foreach (ResourceTuple cost in research.researchCost.costs)
+                {
+                    if (cost.resource == null)
+                    {
+                        continue;
+                    }
+                    BigDouble value = BigDoubleBridge.ToNew(cost.GetValue());
+                    if (!(value > 0) && !baseModel.AccruesFromZero)
+                    {
+                        continue;
+                    }
+                    if (!baseModel.TryGetLinearCoefficients(
+                        value, startLevel, out BigDouble first, out BigDouble slope))
+                    {
+                        return false;
+                    }
+                    if (first < 0 || slope < 0
+                        || BigDouble.IsNaN(first) || BigDouble.IsNaN(slope))
+                    {
+                        return false;
+                    }
+                    if (!(first > 0) && !(slope > 0))
+                    {
+                        continue;
+                    }
+                    AddLinearContribution(
+                        contributions, cost.resource, first, slope, BigDouble.PositiveInfinity);
+                }
+            }
+
+            foreach ((ResourceCostWedge wedge, ResearchSO_CostModel wedgeModel) in wedges)
+            {
+                BigDouble active = BigDouble.PositiveInfinity;
+                if (wedge.HasMax())
+                {
+                    active = wedge.untilLevel - startLevel;
+                    if (!(active > 0))
+                    {
+                        continue;
+                    }
+                }
+
+                foreach (ResourceTuple cost in wedge.costList.costs)
+                {
+                    if (cost.resource == null)
+                    {
+                        continue;
+                    }
+                    BigDouble value = BigDoubleBridge.ToNew(cost.GetValue());
+                    if (!(value > 0) && !wedgeModel.AccruesFromZero)
+                    {
+                        continue;
+                    }
+                    if (!wedgeModel.TryGetLinearCoefficients(
+                        value, startLevel, out BigDouble first, out BigDouble slope))
+                    {
+                        return false;
+                    }
+                    if (first < 0 || slope < 0
+                        || BigDouble.IsNaN(first) || BigDouble.IsNaN(slope))
+                    {
+                        return false;
+                    }
+                    if (!(first > 0) && !(slope > 0))
+                    {
+                        continue;
+                    }
+                    AddLinearContribution(
+                        contributions, cost.resource, first, slope, active);
+                }
+            }
+
+            if (contributions.Count == 0)
+            {
+                result = cap;
+                return true;
             }
 
             BigDouble min = cap;
-            foreach (ResourceTuple cost in one.costs)
+            foreach (KeyValuePair<ResourceSO, List<LinearContribution>> pair in contributions)
             {
-                ResourceSO resource = cost.resource;
-                if (resource == null)
+                BigDouble available = GetRawAvailable(pair.Key);
+                if (BigDouble.IsNaN(available) || !(available > 0))
                 {
-                    continue;
+                    min = BigDouble.Zero;
+                    break;
                 }
-
-                BigDouble first = GetCostValue(one, resource);
-                BigDouble second = GetCostValue(two, resource) - first;
-                BigDouble slope = second - first;
-                if (slope < 0 || (first <= 0 && slope <= 0))
-                {
-                    return false;
-                }
-
-                BigDouble available = resource.bandwidthResource
-                    ? BigDoubleBridge.ToNew(resource.GetMissing())
-                    : BigDoubleBridge.ToNew(resource.quantity)
-                        * BigDoubleBridge.ToNew(resource.quality.AsPercent());
-                if (!(available > 0))
-                {
-                    return true;
-                }
-
-                BigDouble count;
-                if (slope == 0)
-                {
-                    count = first <= 0
-                        ? cap
-                        : (available / first).floor();
-                }
-                else
-                {
-                    count = BigDouble.affordArithmeticSeries(
-                        available, first, slope, BigDouble.Zero).floor();
-                }
-                min = BigDouble.Min(min, BigDouble.Max(count, BigDouble.Zero));
+                BigDouble count = SolveLinearResource(pair.Value, available, cap);
+                min = BigDouble.Min(min, count);
                 if (!(min > 0))
                 {
+                    min = BigDouble.Zero;
                     break;
                 }
             }
 
             result = BigDouble.Min(min, cap);
             return true;
+        }
+
+        private static void AddLinearContribution(
+            Dictionary<ResourceSO, List<LinearContribution>> contributions,
+            ResourceSO resource,
+            BigDouble first,
+            BigDouble slope,
+            BigDouble active)
+        {
+            if (resource == null)
+            {
+                return;
+            }
+            if (!contributions.TryGetValue(resource, out List<LinearContribution> list))
+            {
+                list = new List<LinearContribution>();
+                contributions[resource] = list;
+            }
+            list.Add(new LinearContribution
+            {
+                First = first,
+                Slope = slope,
+                Active = active
+            });
+        }
+
+        private static BigDouble GetRawAvailable(ResourceSO resource)
+        {
+            if (resource == null)
+            {
+                return BigDouble.Zero;
+            }
+            return resource.bandwidthResource
+                ? BigDoubleBridge.ToNew(resource.GetMissing())
+                : BigDoubleBridge.ToNew(resource.quantity)
+                    * BigDoubleBridge.ToNew(resource.quality.AsPercent());
+        }
+
+        private static BigDouble SolveLinearResource(
+            List<LinearContribution> contributions, BigDouble available, BigDouble cap)
+        {
+            if (BigDouble.IsNaN(available) || available <= 0)
+            {
+                return BigDouble.Zero;
+            }
+            if (BigDouble.IsInfinity(available))
+            {
+                return cap;
+            }
+
+            BigDouble remaining = available;
+            BigDouble queued = BigDouble.Zero;
+            int maxSegments = contributions.Count + 2;
+            for (int segment = 0; segment < maxSegments && queued < cap; segment++)
+            {
+                BigDouble segmentLength = cap - queued;
+                BigDouble first = BigDouble.Zero;
+                BigDouble slope = BigDouble.Zero;
+                foreach (LinearContribution contribution in contributions)
+                {
+                    if (!BigDouble.IsInfinity(contribution.Active))
+                    {
+                        BigDouble left = contribution.Active - queued;
+                        if (!(left > 0))
+                        {
+                            continue;
+                        }
+                        if (left < segmentLength)
+                        {
+                            segmentLength = left;
+                        }
+                    }
+                    first += contribution.First + contribution.Slope * queued;
+                    slope += contribution.Slope;
+                }
+                if (!(segmentLength > 0))
+                {
+                    return queued;
+                }
+                if (!(first > 0) && !(slope > 0))
+                {
+                    return cap;
+                }
+
+                BigDouble count;
+                if (slope == 0)
+                {
+                    count = first > 0 ? (remaining / first).floor() : segmentLength;
+                }
+                else if (slope > 0)
+                {
+                    count = BigDouble.affordArithmeticSeries(
+                        remaining, first, slope, BigDouble.Zero).floor();
+                }
+                else
+                {
+                    return queued;
+                }
+                if (BigDouble.IsNaN(count) || count < 0)
+                {
+                    count = BigDouble.Zero;
+                }
+                if (count > segmentLength)
+                {
+                    count = segmentLength;
+                }
+
+                BigDouble cost = SegmentCost(count, first, slope);
+                for (int i = 0; i < 4 && count > 0 && cost > remaining; i++)
+                {
+                    BigDouble ratio = cost / remaining;
+                    BigDouble reduced;
+                    if (BigDouble.IsInfinity(ratio) || BigDouble.IsNaN(ratio))
+                    {
+                        reduced = count - BigDouble.One;
+                    }
+                    else
+                    {
+                        reduced = (count / ratio).floor();
+                        if (!(reduced < count))
+                        {
+                            reduced = count - BigDouble.One;
+                        }
+                    }
+                    if (reduced < 0)
+                    {
+                        reduced = BigDouble.Zero;
+                    }
+                    count = reduced;
+                    cost = SegmentCost(count, first, slope);
+                }
+                if (cost > remaining)
+                {
+                    return queued;
+                }
+                for (int i = 0; i < 4 && count < segmentLength; i++)
+                {
+                    BigDouble next = count + BigDouble.One;
+                    BigDouble nextCost = SegmentCost(next, first, slope);
+                    if (!(nextCost <= remaining))
+                    {
+                        break;
+                    }
+                    count = next;
+                    cost = nextCost;
+                }
+
+                if (count < segmentLength)
+                {
+                    return queued + count;
+                }
+                if (queued + segmentLength >= cap)
+                {
+                    return cap;
+                }
+                remaining -= cost;
+                queued += segmentLength;
+            }
+            return queued;
+        }
+
+        private static BigDouble SegmentCost(
+            BigDouble count, BigDouble first, BigDouble slope)
+        {
+            if (!(count > 0))
+            {
+                return BigDouble.Zero;
+            }
+            if (slope == 0)
+            {
+                return count * first;
+            }
+            return BigDouble.sumArithmeticSeries(
+                count, first, slope, BigDouble.Zero);
+        }
+
+        private static BigDouble ClampAffordable(
+            ResearchSO research, BigDouble startLevel, BigDouble cap, BigDouble candidate)
+        {
+            if (BigDouble.IsNaN(candidate))
+            {
+                return BigDouble.Zero;
+            }
+            candidate = BigDouble.Min(BigDouble.Max(candidate, BigDouble.Zero), cap);
+            if (candidate <= 0)
+            {
+                return BigDouble.Zero;
+            }
+            if (BigDouble.IsInfinity(candidate))
+            {
+                return candidate;
+            }
+            if (!IsResearchCostAffordable(research, startLevel, candidate))
+            {
+                BigDouble probe = candidate;
+                for (int i = 0; i < 8 && probe > 0; i++)
+                {
+                    ResourceCostList cost = GetBatchDevelopmentCostBig(
+                        research, startLevel, probe);
+                    BigDouble ratio = GetCostAffordabilityRatio(cost);
+                    if (!(ratio > 1))
+                    {
+                        break;
+                    }
+                    BigDouble reduced = BigDouble.IsInfinity(ratio) || BigDouble.IsNaN(ratio)
+                        ? probe - BigDouble.One
+                        : (probe / ratio).floor();
+                    if (!(reduced < probe))
+                    {
+                        reduced = probe - BigDouble.One;
+                    }
+                    probe = BigDouble.Max(reduced, BigDouble.Zero);
+                }
+                if (probe > 0 && !IsResearchCostAffordable(research, startLevel, probe))
+                {
+                    probe = BigDouble.Max(probe - BigDouble.One, BigDouble.Zero);
+                }
+                candidate = probe;
+            }
+            for (int i = 0; i < 4 && candidate < cap; i++)
+            {
+                BigDouble next = candidate + BigDouble.One;
+                if (!IsResearchCostAffordable(research, startLevel, next))
+                {
+                    break;
+                }
+                candidate = next;
+            }
+            return candidate;
+        }
+
+        private static Dictionary<ResourceSO, BigDouble> GetBatchCostTotals(
+            ResourceCostList cost)
+        {
+            var totals = new Dictionary<ResourceSO, BigDouble>();
+            if (cost == null || cost.costs == null)
+            {
+                return totals;
+            }
+            foreach (ResourceTuple tuple in cost.costs)
+            {
+                if (tuple.resource == null)
+                {
+                    continue;
+                }
+                BigDouble value = BigDoubleBridge.ToNew(tuple.GetValue());
+                if (!(value > 0))
+                {
+                    continue;
+                }
+                if (totals.TryGetValue(tuple.resource, out BigDouble existing))
+                {
+                    totals[tuple.resource] = existing + value;
+                }
+                else
+                {
+                    totals[tuple.resource] = value;
+                }
+            }
+            return totals;
+        }
+
+        private static bool IsResearchCostAffordable(
+            ResearchSO research, BigDouble startLevel, BigDouble count)
+        {
+            ResourceCostList cost = GetBatchDevelopmentCostBig(research, startLevel, count);
+            foreach (KeyValuePair<ResourceSO, BigDouble> pair in GetBatchCostTotals(cost))
+            {
+                ResourceSO resource = pair.Key;
+                BigDouble rawCost = pair.Value;
+                if (resource.bandwidthResource)
+                {
+                    BigDouble missing = BigDoubleBridge.ToNew(resource.GetMissing());
+                    if (!(missing >= rawCost))
+                    {
+                        return false;
+                    }
+                }
+                else
+                {
+                    BigDouble quality = BigDoubleBridge.ToNew(resource.quality.AsPercent());
+                    if (!(quality > 0))
+                    {
+                        return false;
+                    }
+                    BigDouble trueSpend = rawCost / quality;
+                    BigDouble quantity = BigDoubleBridge.ToNew(resource.quantity);
+                    if (!(quantity >= trueSpend))
+                    {
+                        return false;
+                    }
+                }
+            }
+            return true;
+        }
+
+        private static BigDouble GetCostAffordabilityRatio(ResourceCostList cost)
+        {
+            BigDouble ratio = BigDouble.One;
+            foreach (KeyValuePair<ResourceSO, BigDouble> pair in GetBatchCostTotals(cost))
+            {
+                ResourceSO resource = pair.Key;
+                BigDouble rawCost = pair.Value;
+                BigDouble spend;
+                BigDouble available;
+                if (resource.bandwidthResource)
+                {
+                    spend = rawCost;
+                    available = BigDoubleBridge.ToNew(resource.GetMissing());
+                }
+                else
+                {
+                    BigDouble quality = BigDoubleBridge.ToNew(resource.quality.AsPercent());
+                    if (!(quality > 0))
+                    {
+                        return BigDouble.PositiveInfinity;
+                    }
+                    spend = rawCost / quality;
+                    available = BigDoubleBridge.ToNew(resource.quantity);
+                }
+                if (!(available > 0) || BigDouble.IsNaN(available))
+                {
+                    return BigDouble.PositiveInfinity;
+                }
+                BigDouble resourceRatio = spend / available;
+                if (BigDouble.IsNaN(resourceRatio))
+                {
+                    return BigDouble.PositiveInfinity;
+                }
+                ratio = BigDouble.Max(ratio, resourceRatio);
+            }
+            return ratio;
         }
 
         private static BigDouble GetCostValue(ResourceCostList list, ResourceSO resource)
@@ -943,19 +1402,29 @@ namespace OrbQoLMod.Patches
                         continue;
                     }
 
-                    BigDouble highActive = GetWedgeActiveLevel(wedge, startLevel + count);
-                    BigDouble lowActive = GetWedgeActiveLevel(wedge, startLevel);
-                    if (!(highActive > lowActive))
+                    BigDouble lowActive;
+                    BigDouble activeCount;
+                    if (wedge.HasMax())
                     {
-                        continue;
+                        BigDouble highActive = GetWedgeActiveLevel(wedge, startLevel + count);
+                        lowActive = GetWedgeActiveLevel(wedge, startLevel);
+                        if (!(highActive > lowActive))
+                        {
+                            continue;
+                        }
+                        activeCount = highActive - lowActive;
+                    }
+                    else
+                    {
+                        lowActive = startLevel > 0 ? startLevel : BigDouble.Zero;
+                        activeCount = count;
                     }
 
                     total = total.Add(new ResourceCostList(wedge.costList.costs.Select(cost =>
                     {
                         BigDouble value = BigDoubleBridge.ToNew(cost.GetValue());
-                        BigDouble high = wedgeModel.Sum(value, BigDouble.Zero, highActive);
-                        BigDouble low = wedgeModel.Sum(value, BigDouble.Zero, lowActive);
-                        return cost.NewValue(high - low);
+                        return cost.NewValue(
+                            wedgeModel.Sum(value, lowActive, activeCount));
                     })));
                 }
             }
@@ -991,10 +1460,6 @@ namespace OrbQoLMod.Patches
             {
                 return BigDouble.Zero;
             }
-            if (research.IsDeveloping())
-            {
-                return BigDoubleBridge.ToNew(research.GetDevelopmentCostLevel());
-            }
             if (!research.IsLinkedResearch())
             {
                 return ResearchSO_LevelHelpers.GetPurchasedLevels(research);
@@ -1006,7 +1471,8 @@ namespace OrbQoLMod.Patches
             {
                 if (type != null && type.linkedDevelopCost)
                 {
-                    total += ResearchTypeSO_LevelHelpers.GetTotalDevelopingLevel(type);
+                    total = ResearchSO_LevelHelpers.Add(
+                        total, ResearchTypeSO_LevelHelpers.GetTotalDevelopingLevel(type));
                     linkedCostTypes++;
                 }
             }
@@ -1537,6 +2003,16 @@ namespace OrbQoLMod.Patches
                 return false;
             }
 
+            return IsBelowMaxInvestmentLevelAt(research, level);
+        }
+
+        public static bool IsBelowMaxInvestmentLevelAt(ResearchSO research, BigDouble level)
+        {
+            if (research == null)
+            {
+                return false;
+            }
+
             BigDouble currentInvestment = ResearchSO_LevelHelpers.GetCurrentInvestmentLevel(research);
             BigDouble extra = level - currentInvestment;
             foreach (ResearchTypeSO type in research.researchTypes)
@@ -1586,11 +2062,7 @@ namespace OrbQoLMod.Patches
             BigDouble startLevel = ResearchSO_LevelHelpers.Add(
                 ResearchSO_LevelHelpers.GetPurchasedLevels(__instance),
                 ResearchSO_LevelHelpers.GetQueuedLevels(__instance));
-            BigDouble levelCap = BigDouble.PositiveInfinity;
-            if (__instance.HasMaxLevel())
-            {
-                levelCap = BigDoubleMath.SubtractOrKeep(__instance.maxLevel, startLevel);
-            }
+            BigDouble levelCap = ResearchSO_Helpers.GetQueueLevelCap(__instance, startLevel);
 
             if (!(levelCap > 0))
             {
@@ -1598,14 +2070,8 @@ namespace OrbQoLMod.Patches
                 return false;
             }
 
-            BigDouble maxAffordable = ResearchSO_Helpers.GetMaxAffordableByCost(
+            BigDouble countToQueue = ResearchSO_Helpers.GetQueueCount(
                 __instance, startLevel, levelCap);
-            BigDouble wanted = MultiBuy_Helpers.ResolveFloor(maxAffordable);
-            BigDouble range = ResearchSO_Helpers.GetMaxWithinDevelopRange(
-                __instance, startLevel, levelCap);
-            BigDouble upperBound = BigDouble.Min(BigDouble.Min(wanted, range), levelCap);
-
-            BigDouble countToQueue = BigDouble.Max(upperBound.floor(), BigDouble.Zero);
             if (countToQueue > 0)
             {
                 ResearchSO_LevelHelpers.AddQueuedLevels(__instance, countToQueue);
@@ -1923,6 +2389,35 @@ namespace OrbQoLMod.Patches
         private static bool Prefix(ResearchSO __instance, int lvValue, ref bool __result)
         {
             __result = ResearchSO_Helpers.MeetsLevelRequirementsAt(__instance, lvValue);
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ResearchSO), nameof(ResearchSO.GetDevelopError))]
+    internal static class ResearchSO_GetDevelopError
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(ResearchSO __instance, ref string __result)
+        {
+            if (__instance == null)
+            {
+                __result = string.Empty;
+                return false;
+            }
+            if (__instance.IsComplete())
+            {
+                __result = LocalizationManager.GetString("Research", 0);
+                return false;
+            }
+
+            BigDouble queuedBaseLevel = ResearchSO_LevelHelpers.GetQueuedBaseLevel(__instance);
+            if (!ResearchSO_Helpers.MeetsLevelRequirementsAt(__instance, queuedBaseLevel)
+                || !ResearchSO_Helpers.IsWithinDevelopRangeAt(__instance, queuedBaseLevel))
+            {
+                __result = LocalizationManager.GetString("Research", 1);
+                return false;
+            }
+            __result = string.Empty;
             return false;
         }
     }

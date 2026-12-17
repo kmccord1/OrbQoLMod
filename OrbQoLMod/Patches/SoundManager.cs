@@ -6,6 +6,8 @@ using HarmonyLib;
 using UnityEngine;
 using OrbQoLMod.Tests;
 
+using OrbQoLMod.Helpers;
+
 namespace OrbQoLMod.Patches
 {
     // this impl isnt perfect and causes alot of cutting out, but it 100% fixes sound erorrs when alot play over time and makes it mostly async too
@@ -214,7 +216,7 @@ namespace OrbQoLMod.Patches
                     {
                     }
                 }
-                Debug.Log($"[OrbQoLMod][Sound] active={Active.Count} pending={Pending.Count} free={Free.Count} playing={playing} droppedFrame={droppedFrame} droppedActive={droppedActive} droppedPool={droppedPool} releasedPlaying={releasedPlaying}");
+                ModLogger.Info($"[Sound] active={Active.Count} pending={Pending.Count} free={Free.Count} playing={playing} droppedFrame={droppedFrame} droppedActive={droppedActive} droppedPool={droppedPool} releasedPlaying={releasedPlaying}");
             }
 
             float now = Time.realtimeSinceStartup;

@@ -16,7 +16,6 @@ namespace OrbQoLMod.Patches
 
     internal static class CraftingRecipeSO_Helpers
     {
-        private static readonly BigDouble MaxLevel = BigDouble.Pow(10, 1e30);
         private const int ExactLevelCount = 64;
         private const int TailTermCount = 24;
 
@@ -247,7 +246,7 @@ namespace OrbQoLMod.Patches
 
             if (baseCost.costs.Count == 0)
             {
-                return MaxLevel;
+                return BigDouble.PositiveInfinity;
             }
 
             if (!SetToLevel(baseCost, perLevelModifiers, startLevel + 1).HasEnough())
@@ -256,6 +255,10 @@ namespace OrbQoLMod.Patches
             }
 
             BigDouble maxBase = BigDoubleBridge.ToNew(baseCost.MaximumCostTimes());
+            if (BigDouble.IsInfinity(maxBase))
+            {
+                return BigDouble.PositiveInfinity;
+            }
             if (maxBase <= 1)
             {
                 return 1;
@@ -264,11 +267,10 @@ namespace OrbQoLMod.Patches
             if (!TryGetCostModel(perLevelModifiers, out BigDouble multiplier, out BigDouble exponent))
             {
                 return ClampLevels(
-                    baseCost, perLevelModifiers, startLevel,
-                    BigDouble.Min(maxBase, MaxLevel));
+                    baseCost, perLevelModifiers, startLevel, maxBase);
             }
 
-            BigDouble maxAdditional = BigDouble.MaxValue;
+            BigDouble maxAdditional = BigDouble.PositiveInfinity;
 
             foreach (ResourceTuple cost in baseCost.costs)
             {
@@ -308,10 +310,6 @@ namespace OrbQoLMod.Patches
                 }
 
                 BigDouble additional = (scaled + 1 - startLevel).floor();
-                if (additional > MaxLevel)
-                {
-                    additional = MaxLevel;
-                }
 
                 if (additional < maxAdditional)
                 {
@@ -319,11 +317,10 @@ namespace OrbQoLMod.Patches
                 }
             }
 
-            if (maxAdditional == BigDouble.MaxValue)
+            if (BigDouble.IsInfinity(maxAdditional))
             {
                 return ClampLevels(
-                    baseCost, perLevelModifiers, startLevel,
-                    BigDouble.Min(maxBase, MaxLevel));
+                    baseCost, perLevelModifiers, startLevel, maxBase);
             }
 
             BigDouble result = BigDouble.Max(maxAdditional, 0);
@@ -398,7 +395,7 @@ namespace OrbQoLMod.Patches
         {
             if (baseCost.costs.Count == 0)
             {
-                return MaxLevel;
+                return BigDouble.PositiveInfinity;
             }
 
             BigDouble max = BigDouble.PositiveInfinity;
@@ -423,7 +420,7 @@ namespace OrbQoLMod.Patches
 
             if (BigDouble.IsInfinity(max))
             {
-                return MaxLevel;
+                return BigDouble.PositiveInfinity;
             }
 
             return BigDouble.Max(max, 0);

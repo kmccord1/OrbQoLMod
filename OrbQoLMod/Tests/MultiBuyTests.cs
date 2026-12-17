@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Linq;
 using System.Reflection;
@@ -66,7 +66,7 @@ namespace OrbQoLMod.Tests
                 double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0
                     / System.Diagnostics.Stopwatch.Frequency;
                 string line = $"[MultiBuyTest] stage {name} ms={ms:F1} total={ElapsedMs():F1}";
-                Debug.Log(line);
+                ModLogger.Info(line);
                 TestSaveMode.Log(line);
             }
         }
@@ -106,9 +106,9 @@ namespace OrbQoLMod.Tests
             long captureStarted = System.Diagnostics.Stopwatch.GetTimestamp();
             List<ResourceSnapshot> resourceSnapshot = CaptureResources();
             string captureLine = $"[MultiBuyTest] stage capture-resources ms={(System.Diagnostics.Stopwatch.GetTimestamp() - captureStarted) * 1000.0 / System.Diagnostics.Stopwatch.Frequency:F1} total={ElapsedMs():F1}";
-            Debug.Log(captureLine);
+            ModLogger.Info(captureLine);
             TestSaveMode.Log(captureLine);
-            Debug.Log("[MultiBuyTest] BEGIN");
+            ModLogger.Info("[MultiBuyTest] BEGIN");
 
             try
             {
@@ -118,6 +118,7 @@ namespace OrbQoLMod.Tests
                 RunStage("achievement-strength-tooltip", TestAchievementStrengthTooltip);
                 RunStage("achievement-extreme", TestAchievementExtremeTiers);
                 RunStage("structure-cost-model", TestStructureCostModel);
+                RunStage("structure-attr-buy-max", TestStructureAttributeBuyMaxSave);
                 RunStage("structure-rank-sync", TestStructureRankAutoSync);
                 RunStage("structure-rank-levelup", TestStructureRankLevelUpApplies);
                 RunStage("structure-rank-tiny-effect", TestStructureRankTinyEffect);
@@ -164,6 +165,7 @@ namespace OrbQoLMod.Tests
 
 
                 RunStage("orb-effect", TestOrbEffect);
+                RunStage("resource-xp-levelup", TestResourceXpLevelUp);
                 RunStage("research-real-save", TestResearchRealSave);
                 if (ResearchOnly)
                 {
@@ -180,6 +182,7 @@ namespace OrbQoLMod.Tests
                     RunStage("research-scaling-accuracy", TestResearchScalingAccuracy);
                     RunStage("upgrade-cost-scaling", TestUpgradeCostScaling);
                     RunStage("research-bonus-levels", TestResearchBonusLevels);
+                    RunStage("research-queue-percent-cap", TestResearchQueuePercentageCap);
                     RunStage("resource-advancement-caps", TestResourceAdvancementCaps);
                 }
                 RunStage("inflate-resources", InflateResources);
@@ -206,6 +209,7 @@ namespace OrbQoLMod.Tests
 
                 RunStage("alchemy", TestAlchemy);
                 RunStage("consumables", TestConsumables);
+                RunStage("consumable-big-operations", TestConsumableBigOperations);
                 RunStage("equipment", TestEquipment);
                 RunStage("research-selections", TestResearch);
                 RunStage("structures", TestStructures);
@@ -222,13 +226,23 @@ namespace OrbQoLMod.Tests
                 RunStage("echo-power-single-items", TestEchoPowerSingleItems);
                 RunStage("crafting-automation", TestCraftingAutomation);
                 RunStage("glyphs", TestGlyphs);
+                RunStage("glyph-stack-roundtrip", TestGlyphStackRoundtrip);
+                RunStage("glyph-ui-add", TestGlyphUiAdd);
+                RunStage("spell-level", TestSpellLevelDisplay);
                 RunStage("harvest", TestHarvest);
                 RunStage("plots", TestPlots);
+                RunStage("treasure-samples", TestTreasureSamples);
+                RunStage("workshop-treasure-proc", TestWorkshopTreasureProc);
+                RunStage("consumable-big-gain", TestConsumableBigGain);
                 RunStage("empty-plot-serialization", TestEmptyPlotSerialization);
                 RunStage("timer-bulk", TestTimerBulk);
                 RunStage("selector-sidecar", TestNumberVariableSelector);
                 RunStage("real-attribute-buy-max", TestRealAttributeBuyMax);
+                RunStage("workshop-purchase", TestWorkshopPurchase);
                 RunStage("structure-big-gains", TestStructureBigGains);
+                RunStage("structure-gain-unbound", TestStructureGainUnbound);
+                RunStage("consumable-scroll-diag", TestConsumableScrollDiagnostic);
+                RunStage("rank-effect-display", TestRankEffectDisplay);
                 RunStage("advancement-big", TestAdvancementBigGain);
                 RunStage("rating-bigdouble", TestRatingBigDouble);
                 RunStage("sliders", TestSliders);
@@ -237,6 +251,7 @@ namespace OrbQoLMod.Tests
                 RunStage("achievement-unlock", TestAchievementUnlock);
                 RunStage("achievement-research-target", TestAchievementResearchTarget);
                 RunStage("verify-records", VerifyRecords);
+                RunStage("saved-stack-sidecar", TestSavedStackSidecar);
             }
             catch (Exception exception)
             {
@@ -249,10 +264,10 @@ namespace OrbQoLMod.Tests
                 double restoreMs = (System.Diagnostics.Stopwatch.GetTimestamp() - restoreStarted) * 1000.0
                     / System.Diagnostics.Stopwatch.Frequency;
                 string restoreLine = $"[MultiBuyTest] stage restore-resources ms={restoreMs:F1} total={ElapsedMs():F1}";
-                Debug.Log(restoreLine);
+                ModLogger.Info(restoreLine);
                 TestSaveMode.Log(restoreLine);
                 string doneLine = $"[MultiBuyTest] DONE failures={failures} skips={skips} records={MultiBuyTestLog.Entries.Count} totalMs={ElapsedMs():F1}";
-                Debug.Log(doneLine);
+                ModLogger.Info(doneLine);
                 TestSaveMode.Log(doneLine);
             }
         }
@@ -1015,6 +1030,105 @@ namespace OrbQoLMod.Tests
             }
         }
 
+        private static void TestStructureAttributeBuyMaxSave()
+        {
+            if (ActionManager.GetRemainingRoom() >= 1000000000)
+            {
+                Skip("structure attribute save targets skipped for oversized action cap");
+                return;
+            }
+            BigDouble normalMaxLevel = BigDouble.Pow(10, 12);
+            List<StructureSO> attributes = Resources.FindObjectsOfTypeAll<StructureSO>()
+                .Where(x => x != null
+                    && x.structureType != null
+                    && x.structureType.structureSuffix == StructureTypeSO.StructureSuffix.Attribute
+                    && StructureSO_LevelHelpers.GetQuantity(x) > 0
+                    && StructureSO_LevelHelpers.GetQuantity(x) < normalMaxLevel)
+                .OrderBy(x => x.GetName())
+                .ToList();
+            if (attributes.Count == 0)
+            {
+                Skip("structure attribute save targets missing");
+                return;
+            }
+
+            List<ResourceSnapshot> snapshot = CaptureResources();
+            int originalSelection = GlobalVariables.GetMultiBuy().AsInt();
+            int tested = 0;
+            try
+            {
+                SetSelection(MultiBuy_Helpers.MaxOption);
+                foreach (StructureSO attribute in attributes)
+                {
+                    BigDouble originalQuantity = StructureSO_LevelHelpers.GetQuantity(attribute);
+                    BigDouble originalQueued = StructureSO_LevelHelpers.GetQueuedQuantity(attribute);
+                    try
+                    {
+                        ResetActionQueue();
+                        RestoreResources(snapshot);
+                        StructureSO_LevelHelpers.SetQueuedQuantity(attribute, BigDouble.Zero);
+                        attribute.ApplyRankCostMods();
+                        BigDouble q = StructureSO_LevelHelpers.GetQuantity(attribute);
+                        int room = ActionManager.GetRemainingRoom();
+                        if (room <= 0)
+                        {
+                            continue;
+                        }
+
+                        int expected = FindExactBoundary(attribute, q, room);
+                        int oneShot = StructureSO_Helpers.GetMaxAffordableCountOneShot(
+                            attribute, q, room);
+                        Check(oneShot == expected,
+                            $"structure attribute one-shot mismatch name={attribute.GetName()} oneShot={oneShot} expected={expected} start={q} room={room}");
+                        Check(expected > 0,
+                            $"structure attribute unaffordable on save name={attribute.GetName()} start={q}");
+                        if (expected <= 0)
+                        {
+                            continue;
+                        }
+
+                        long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                        attribute.Purchase(false);
+                        double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started)
+                            * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                        BigDouble queued = StructureSO_LevelHelpers.GetQueuedQuantity(attribute);
+                        Check(queued == expected,
+                            $"structure attribute buy-max mismatch name={attribute.GetName()} queued={queued} expected={expected} start={q}");
+
+                        RestoreResources(snapshot);
+                        Check(StructureSO_Helpers.GetBatchCost(
+                                attribute, q, expected, allowFastModel: true).HasEnough(),
+                            $"structure attribute max cost unaffordable name={attribute.GetName()} count={expected} start={q}");
+                        if (expected < room)
+                        {
+                            Check(!StructureSO_Helpers.GetBatchCost(
+                                    attribute, q, expected + 1, allowFastModel: true).HasEnough(),
+                                $"structure attribute max+1 still affordable name={attribute.GetName()} count={expected} start={q}");
+                        }
+                        ModLogger.Info(
+                            $"[StructureMax] name={attribute.GetName()} start={q} room={room} queued={queued} ms={ms:F2}");
+                        tested++;
+                    }
+                    finally
+                    {
+                        ResetActionQueue();
+                        StructureSO_LevelHelpers.SetQuantity(attribute, originalQuantity);
+                        StructureSO_LevelHelpers.SetQueuedQuantity(attribute, originalQueued);
+                        attribute.ApplyRankCostMods();
+                        RestoreResources(snapshot);
+                    }
+                }
+            }
+            finally
+            {
+                SetSelection(originalSelection);
+                ResetActionQueue();
+                RestoreResources(snapshot);
+            }
+            Check(tested == attributes.Count,
+                $"structure attribute save tested={tested} expected={attributes.Count}");
+        }
+
         private static void TestStructureRankAutoSync()
         {
             StructureSO structure = Resources.FindObjectsOfTypeAll<StructureSO>()
@@ -1733,6 +1847,11 @@ namespace OrbQoLMod.Tests
                 $"scribe cached purchase diverged cached={cached} fresh={fresh}");
             Check(cachedAgain == cached,
                 "scribe cached purchase is not stable");
+
+            BigDouble emptyMax = BigDoubleBridge.ToNew(
+                new ResourceCostList().MaximumCostTimes());
+            Check(BigDouble.IsInfinity(emptyMax),
+                $"scribe empty cost max should be unbounded, was {emptyMax}");
         }
 
         private static void TestBuildTimeFormatting()
@@ -2531,6 +2650,48 @@ namespace OrbQoLMod.Tests
                 {
                     ResearchSO_LevelHelpers.SetQueuedLevels(ascend, originalQueued);
                 }
+
+                List<ResourceSnapshot> snapshot = CaptureResources();
+                try
+                {
+                    BigDouble highStart = BigDouble.Pow(10, 18);
+                    Check(TryExpectedResearchBatchCost(
+                            ascend, highStart, BigDouble.One, out Dictionary<ResourceSO, BigDouble> expectedOne),
+                        "ascend high-level expected cost unsupported");
+                    Check(ExpectedCostsClose(
+                            expectedOne,
+                            ResearchSO_Helpers.GetBatchNetCost(ascend, highStart, BigDouble.One),
+                            1e-9,
+                            out string oneDetail),
+                        $"ascend high-level net cost mismatch {oneDetail}");
+                    Check(TryExpectedResearchBatchCost(
+                            ascend, highStart, 10, out Dictionary<ResourceSO, BigDouble> expectedTen),
+                        "ascend high-level expected batch unsupported");
+                    Check(ExpectedCostsClose(
+                            expectedTen,
+                            ResearchSO_Helpers.GetBatchNetCost(ascend, highStart, 10),
+                            1e-9,
+                            out string tenDetail),
+                        $"ascend high-level batch cost mismatch {tenDetail}");
+
+                    foreach (KeyValuePair<ResourceSO, BigDouble> pair in expectedTen)
+                    {
+                        if (pair.Key.bandwidthResource)
+                        {
+                            continue;
+                        }
+                        pair.Key.quality = new ValueModifierRecord(100.0);
+                        pair.Key.quantity = BigDoubleBridge.ToOld(pair.Value);
+                    }
+                    BigDouble maxAtHigh = ResearchSO_Helpers.GetMaxAffordableByCost(
+                        ascend, highStart, BigDouble.PositiveInfinity);
+                    Check(maxAtHigh == 10,
+                        $"ascend high-level max={maxAtHigh} expected=10");
+                }
+                finally
+                {
+                    RestoreResources(snapshot);
+                }
             }
         }
 
@@ -2681,7 +2842,7 @@ namespace OrbQoLMod.Tests
                 Check(StructureSO_LevelHelpers.GetQuantity(structure) >= originalQuantity + 1,
                     $"real attribute did not complete q={StructureSO_LevelHelpers.GetQuantity(structure)}");
                 Check(ms < 250.0, $"real attribute single slow={ms:F1}ms");
-                Debug.Log($"[MultiBuyTest] real-attribute-single name={structure.GetName()} q={StructureSO_LevelHelpers.GetQuantity(structure)} echo={structure.queuedEchos} powerBonus={StructureSO_LevelHelpers.GetSelfBonusLevels(structure)} ms={ms:F3}");
+                ModLogger.Info($"[MultiBuyTest] real-attribute-single name={structure.GetName()} q={StructureSO_LevelHelpers.GetQuantity(structure)} echo={structure.queuedEchos} powerBonus={StructureSO_LevelHelpers.GetSelfBonusLevels(structure)} ms={ms:F3}");
             }
             catch (Exception exception)
             {
@@ -2707,7 +2868,9 @@ namespace OrbQoLMod.Tests
         }
         private static void TestResearchRealSave()
         {
-            string[] targets = { "Expert Wizardry", "Expert Alchemy", "Ascend Mysticism", "Ascend Alchemy", "Improved Study" };
+            RunStage("research-ascend-save", TestAscendResearchSave);
+            RunStage("research-queue-button", TestResearchQueueButtonState);
+            string[] targets = { "Expert Wizardry", "Expert Alchemy", "Ascend Mysticism", "Ascend Alchemy", "Ascend Storm", "Improved Study" };
             foreach (string target in targets)
             {
                 ResearchSO research = Resources.FindObjectsOfTypeAll<ResearchSO>()
@@ -2754,8 +2917,14 @@ namespace OrbQoLMod.Tests
                         research, startLevel, levelCap);
                     BigDouble range = ResearchSO_Helpers.GetMaxWithinDevelopRange(
                         research, startLevel, levelCap);
-                    BigDouble expectedMax = BigDouble.Min(
-                        BigDouble.Min(MultiBuy_Helpers.ResolveFloor(upperBound), range), levelCap).floor();
+                    BigDouble affordable = BigDouble.Max(
+                        BigDouble.Min(upperBound, levelCap).floor(), BigDouble.Zero);
+                    BigDouble rangeCap = BigDouble.Max(
+                        BigDouble.Min(range, levelCap).floor(), BigDouble.Zero);
+                    BigDouble expectedMax = BigDouble.Max(
+                        BigDouble.Min(
+                            MultiBuy_Helpers.ResolveFloor(affordable), rangeCap).floor(),
+                        BigDouble.Zero);
                     maxQueued = BigDouble.Max(maxQueued, expectedMax);
                     long started = System.Diagnostics.Stopwatch.GetTimestamp();
                     research.QueueDevelopment();
@@ -2763,7 +2932,12 @@ namespace OrbQoLMod.Tests
                     double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     Check(queued <= BigDouble.Max(expectedMax, BigDouble.One),
                         $"real research overflow {label} queued={queued} expected={expectedMax}");
-                    Debug.Log($"[MultiBuyTest] research-real name={research.GetName()} selection={selection} queued={queued} expectedMax={expectedMax} ms={ms:F3}");
+                    if (selection == MultiBuy_Helpers.MaxOption && expectedMax > 0)
+                    {
+                        Check(queued == expectedMax,
+                            $"real research max mismatch {label} queued={queued} expected={expectedMax}");
+                    }
+                    ModLogger.Info($"[MultiBuyTest] research-real name={research.GetName()} selection={selection} queued={queued} expectedMax={expectedMax} affordable={affordable} range={rangeCap} ms={ms:F3}");
                 }
             }
             catch (Exception exception)
@@ -2788,7 +2962,7 @@ namespace OrbQoLMod.Tests
 
             if (label.IndexOf("Expert Wizardry", StringComparison.OrdinalIgnoreCase) >= 0)
             {
-                Debug.Log($"[MultiBuyTest] research-real max={maxQueued} for {label}");
+                ModLogger.Info($"[MultiBuyTest] research-real max={maxQueued} for {label}");
             }
         }
 
@@ -2839,7 +3013,7 @@ namespace OrbQoLMod.Tests
             Check(totalQueued > 0, "repeated research queued nothing");
             Check(totalQueued <= 1100, $"repeated research overspent total={totalQueued}");
             Check(exhausted || (cost.resource != null && cost.resource.GetMissing() <= 0), $"repeated research did not exhaust advances total={totalQueued} missing={cost.resource?.GetMissing()}");
-            Debug.Log($"[MultiBuyTest] research-repeat total={totalQueued} exhausted={exhausted} missing={cost.resource?.GetMissing()}");
+            ModLogger.Info($"[MultiBuyTest] research-repeat total={totalQueued} exhausted={exhausted} missing={cost.resource?.GetMissing()}");
         }
         private static void TestResearchBulkLayers()
         {
@@ -2915,10 +3089,16 @@ namespace OrbQoLMod.Tests
                             + ResearchSO_LevelHelpers.GetQueuedLevels(research);
                         BigDouble maxAffordable = ResearchSO_Helpers.GetMaxAffordableByCost(
                             research, startLevel, BigDouble.PositiveInfinity);
-                        BigDouble expected = BigDouble.Min(
-                            MultiBuy_Helpers.ResolveFloor(maxAffordable),
+                        BigDouble effective = BigDouble.Min(
+                            maxAffordable,
                             ResearchSO_Helpers.GetMaxWithinDevelopRange(
                                 research, startLevel, BigDouble.PositiveInfinity)).floor();
+                        BigDouble expected = BigDouble.Max(
+                            BigDouble.Min(
+                                MultiBuy_Helpers.ResolveFloor(
+                                    BigDouble.Max(effective, BigDouble.Zero)),
+                                effective).floor(),
+                            BigDouble.Zero);
 
                         long started = System.Diagnostics.Stopwatch.GetTimestamp();
                         research.QueueDevelopment();
@@ -2929,7 +3109,7 @@ namespace OrbQoLMod.Tests
                         Check(BigDouble.Abs(difference) <= BigDouble.One,
                             $"bulk research mismatch {scaleName} selection={selection} queued={queued} expected={expected}");
                         Check(ms < 25, $"bulk research slow {ms:F1}ms");
-                        Debug.Log($"[MultiBuyTest] research-bulk name={research.GetName()} scale={scaleName} selection={selection} queued={queued} expected={expected} ms={ms:F3}");
+                        ModLogger.Info($"[MultiBuyTest] research-bulk name={research.GetName()} scale={scaleName} selection={selection} queued={queued} expected={expected} ms={ms:F3}");
                     }
                 }
 
@@ -2951,7 +3131,7 @@ namespace OrbQoLMod.Tests
                         $"bulk research completion level={completedLevel} queued={completionQueue}");
                     Check(completionMs < 1000.0,
                         $"bulk research completion slow {completionMs:F1}ms queued={completionQueue}");
-                    Debug.Log($"[MultiBuyTest] research-complete queued={completionQueue} level={completedLevel} ms={completionMs:F3}");
+                    ModLogger.Info($"[MultiBuyTest] research-complete queued={completionQueue} level={completedLevel} ms={completionMs:F3}");
 
                     SetResources(completionScale, true);
                     SetBandwidthMax(completionScale);
@@ -2969,7 +3149,7 @@ namespace OrbQoLMod.Tests
                     research.IncrementResearchStage();
                     completionMs = (System.Diagnostics.Stopwatch.GetTimestamp() - completionStarted) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     Check(completionMs < 5.0, $"warm bulk research completion slow {completionMs:F3}ms");
-                    Debug.Log($"[MultiBuyTest] research-complete-warm queued={secondQueue} level={ResearchSO_LevelHelpers.GetLevel(research)} ms={completionMs:F3}");
+                    ModLogger.Info($"[MultiBuyTest] research-complete-warm queued={secondQueue} level={ResearchSO_LevelHelpers.GetLevel(research)} ms={completionMs:F3}");
             }
             catch (Exception exception)
             {
@@ -3045,7 +3225,7 @@ namespace OrbQoLMod.Tests
                     Check(!BigDouble.IsNaN(value) && !BigDouble.IsInfinity(value)
                         && value >= 0, $"research cost sidecar bad {value}");
                 }
-                Debug.Log($"[MultiBuyTest] research-cost level={ResearchSO_LevelHelpers.GetPurchasedLevels(research)} first={BigDoubleBridge.ToNew(devCost.costs[0].GetValue())}");
+                ModLogger.Info($"[MultiBuyTest] research-cost level={ResearchSO_LevelHelpers.GetPurchasedLevels(research)} first={BigDoubleBridge.ToNew(devCost.costs[0].GetValue())}");
 
                 JsonSaveData save = research.CollectSaveData();
                 Check(BigDouble.Parse(save.obj["level"].ToString()) == huge, "research save level");
@@ -3061,7 +3241,7 @@ namespace OrbQoLMod.Tests
                 Check(ResearchSO_LevelHelpers.GetQueuedLevelsRaw(research) == huge + 123, "research load queue");
                 Check(ResearchSO_LevelHelpers.GetSelfBonusLevels(research) == huge + 456, "research load self bonus");
 
-                Debug.Log($"[MultiBuyTest] research-sidecar level={ResearchSO_LevelHelpers.GetPurchasedLevels(research)} queued={ResearchSO_LevelHelpers.GetQueuedLevelsRaw(research)} self={ResearchSO_LevelHelpers.GetSelfBonusLevels(research)} display={research.GetDisplayType()}");
+                ModLogger.Info($"[MultiBuyTest] research-sidecar level={ResearchSO_LevelHelpers.GetPurchasedLevels(research)} queued={ResearchSO_LevelHelpers.GetQueuedLevelsRaw(research)} self={ResearchSO_LevelHelpers.GetSelfBonusLevels(research)} display={research.GetDisplayType()}");
             }
             catch (Exception exception)
             {
@@ -3094,7 +3274,7 @@ namespace OrbQoLMod.Tests
                 orb.maxQuantity.SetBase(originalMax.ToDouble());
                 orbXp.ApplyLevels();
                 BigDouble after = BigDoubleBridge.ToNew(orb.maxQuantity.GetValue());
-                Debug.Log($"[OrbEffect] before={originalMax} after={after} applied={ResourceSO_Helpers.GetAppliedLevels(orbXp)}");
+                ModLogger.Info($"[OrbEffect] before={originalMax} after={after} applied={ResourceSO_Helpers.GetAppliedLevels(orbXp)}");
                 Check(after > originalMax + 1000000000.0,
                     $"orb effect gain failed {originalMax} -> {after}");
             }
@@ -3216,7 +3396,7 @@ namespace OrbQoLMod.Tests
                 Check(capped ? ours >= 1000 : Math.Abs(ours - vanilla) <= 1,
                     $"accuracy structure scale={scaleName} vanilla={vanilla} ours={ours} target={structure.GetName()} base={structure.baseCost.Print()} first={first.Print()} ours1000={oursCost.Print()}");
                 double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Debug.Log($"[MultiBuyAccuracy] structure scale={scaleName} vanilla={vanilla} ours={ours} ms={ms:F3}");
+                ModLogger.Info($"[MultiBuyAccuracy] structure scale={scaleName} vanilla={vanilla} ours={ours} ms={ms:F3}");
             }
             finally
             {
@@ -3273,7 +3453,7 @@ namespace OrbQoLMod.Tests
                 Check(capped ? ours >= 1000 : Math.Abs(ours - vanilla) <= 1,
                     $"accuracy upgrade scale={scaleName} vanilla={vanilla} ours={ours}");
                 double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Debug.Log($"[MultiBuyAccuracy] upgrade scale={scaleName} vanilla={vanilla} ours={ours} ms={ms:F3}");
+                ModLogger.Info($"[MultiBuyAccuracy] upgrade scale={scaleName} vanilla={vanilla} ours={ours} ms={ms:F3}");
             }
             finally
             {
@@ -3340,6 +3520,708 @@ namespace OrbQoLMod.Tests
             }
             return true;
         }
+        private static BigDouble ExpectedApplyModifier(
+            ValueModifier modifier, BigDouble value, BigDouble scalar)
+        {
+            if ((object)modifier == null || modifier.IsEmpty())
+            {
+                return value;
+            }
+            BigDouble adjust = BigDoubleBridge.ToNew(modifier.GetRealAdjust());
+            switch (modifier.type)
+            {
+                case ValueModifier.ValueModifierType.Raw:
+                    return value + adjust * scalar;
+                case ValueModifier.ValueModifierType.MultiDiminishing:
+                    return value * (BigDouble.One + adjust * scalar);
+                case ValueModifier.ValueModifierType.MultiStacking:
+                    return value * BigDouble.Pow(adjust, scalar);
+                case ValueModifier.ValueModifierType.Reduction:
+                    return value / (BigDouble.One + adjust * scalar);
+                case ValueModifier.ValueModifierType.Exponent:
+                    return BigDouble.Pow(value, BigDouble.Pow(adjust, scalar));
+                default:
+                    return value;
+            }
+        }
+
+        private static void AddExpectedCost(
+            Dictionary<ResourceSO, BigDouble> totals, ResourceSO resource, BigDouble value)
+        {
+            if (resource == null || value == 0 || BigDouble.IsNaN(value))
+            {
+                return;
+            }
+            totals[resource] = totals.TryGetValue(resource, out BigDouble current)
+                ? current + value
+                : value;
+        }
+
+        private static bool TryAddExpectedModelCosts(
+            Dictionary<ResourceSO, BigDouble> totals,
+            ResourceCostList costList,
+            ValueModifier modifier,
+            BigDouble startLevel,
+            BigDouble count)
+        {
+            if (costList == null || costList.costs == null || !(count > 0))
+            {
+                return true;
+            }
+            bool empty = (object)modifier == null || modifier.IsEmpty();
+            BigDouble adjust = empty
+                ? BigDouble.Zero
+                : BigDoubleBridge.ToNew(modifier.GetRealAdjust());
+            BigDouble sumLevelMinusOne =
+                count * startLevel + count * (count - BigDouble.One) / 2;
+            bool startPowReady = false;
+            BigDouble startPow = BigDouble.Zero;
+            foreach (ResourceTuple tuple in costList.costs)
+            {
+                if (tuple.resource == null)
+                {
+                    continue;
+                }
+                BigDouble value = BigDoubleBridge.ToNew(tuple.GetValue());
+                BigDouble total;
+                if (empty)
+                {
+                    total = value * count;
+                }
+                else
+                {
+                    switch (modifier.type)
+                    {
+                        case ValueModifier.ValueModifierType.Raw:
+                            total = value * count + adjust * sumLevelMinusOne;
+                            break;
+                        case ValueModifier.ValueModifierType.MultiDiminishing:
+                            total = value * count + value * adjust * sumLevelMinusOne;
+                            break;
+                        case ValueModifier.ValueModifierType.MultiStacking:
+                            if (adjust == 1)
+                            {
+                                total = value * count;
+                            }
+                            else
+                            {
+                                if (!startPowReady)
+                                {
+                                    startPow = BigDouble.Pow(adjust, startLevel);
+                                    startPowReady = true;
+                                }
+                                total = value * startPow
+                                    * (BigDouble.Pow(adjust, count) - BigDouble.One)
+                                    / (adjust - BigDouble.One);
+                            }
+                            break;
+                        case ValueModifier.ValueModifierType.Reduction:
+                        case ValueModifier.ValueModifierType.Exponent:
+                            if (!(count <= 1024))
+                            {
+                                return false;
+                            }
+                            total = BigDouble.Zero;
+                            int steps = count.ToInt();
+                            for (int j = 0; j < steps; j++)
+                            {
+                                total += ExpectedApplyModifier(
+                                    modifier, value, startLevel + j);
+                            }
+                            break;
+                        default:
+                            total = value * count;
+                            break;
+                    }
+                }
+                AddExpectedCost(totals, tuple.resource, total);
+            }
+            return true;
+        }
+
+        private static bool TryExpectedResearchBatchCost(
+            ResearchSO research,
+            BigDouble startLevel,
+            BigDouble count,
+            out Dictionary<ResourceSO, BigDouble> totals)
+        {
+            totals = new Dictionary<ResourceSO, BigDouble>();
+            if (!(count > 0))
+            {
+                return true;
+            }
+            bool ok = true;
+            if (research.researchCost != null)
+            {
+                ok &= TryAddExpectedModelCosts(
+                    totals,
+                    research.researchCost,
+                    research.researchCostPerLevel,
+                    startLevel,
+                    count);
+            }
+            if (research.researchCostWedges != null)
+            {
+                foreach (ResourceCostWedge wedge in research.researchCostWedges)
+                {
+                    if (wedge == null || wedge.costList == null)
+                    {
+                        continue;
+                    }
+                    BigDouble activeCount = count;
+                    if (wedge.HasMax())
+                    {
+                        BigDouble active = wedge.untilLevel - startLevel;
+                        if (!(active > 0))
+                        {
+                            continue;
+                        }
+                        if (active < activeCount)
+                        {
+                            activeCount = active;
+                        }
+                    }
+                    ok &= TryAddExpectedModelCosts(
+                        totals, wedge.costList, wedge.perLevelMod, startLevel, activeCount);
+                }
+            }
+            return ok;
+        }
+
+        private static bool ExpectedCostsClose(
+            Dictionary<ResourceSO, BigDouble> expected,
+            ResourceCostList actual,
+            double tolerance,
+            out string detail)
+        {
+            detail = string.Empty;
+            Dictionary<ResourceSO, BigDouble> actualTotals = SumCosts(actual);
+            var resources = new HashSet<ResourceSO>(expected.Keys.Where(x => x != null));
+            foreach (ResourceSO resource in actualTotals.Keys)
+            {
+                if (resource != null)
+                {
+                    resources.Add(resource);
+                }
+            }
+            foreach (ResourceSO resource in resources)
+            {
+                BigDouble expectedValue = expected.TryGetValue(resource, out BigDouble e)
+                    ? e
+                    : BigDouble.Zero;
+                BigDouble actualValue = actualTotals.TryGetValue(resource, out BigDouble a)
+                    ? a
+                    : BigDouble.Zero;
+                if (expectedValue == 0 && actualValue == 0)
+                {
+                    continue;
+                }
+                BigDouble scale = BigDouble.Max(
+                    BigDouble.Max(BigDouble.Abs(expectedValue), BigDouble.Abs(actualValue)),
+                    BigDouble.One);
+                BigDouble diff = BigDouble.Abs(expectedValue - actualValue);
+                if (BigDouble.IsNaN(diff) || diff / scale > tolerance)
+                {
+                    detail += $"{resource.GetName()} expected={expectedValue} actual={actualValue} rel={diff / scale} ";
+                    return false;
+                }
+            }
+            return true;
+        }
+
+        private static BigDouble ExpectedRawAvailable(ResourceSO resource)
+        {
+            if (resource == null)
+            {
+                return BigDouble.Zero;
+            }
+            return resource.bandwidthResource
+                ? BigDoubleBridge.ToNew(resource.GetMissing())
+                : BigDoubleBridge.ToNew(resource.quantity)
+                    * BigDoubleBridge.ToNew(resource.quality.AsPercent());
+        }
+
+        private static bool TryExpectedIsAffordable(
+            ResearchSO research,
+            BigDouble startLevel,
+            BigDouble count,
+            out bool affordable)
+        {
+            affordable = false;
+            if (!TryExpectedResearchBatchCost(
+                research, startLevel, count, out Dictionary<ResourceSO, BigDouble> totals))
+            {
+                return false;
+            }
+            foreach (KeyValuePair<ResourceSO, BigDouble> pair in totals)
+            {
+                BigDouble rawCost = pair.Value;
+                if (!(rawCost > 0))
+                {
+                    continue;
+                }
+                if (BigDouble.IsNaN(rawCost))
+                {
+                    return true;
+                }
+                ResourceSO resource = pair.Key;
+                if (resource.bandwidthResource)
+                {
+                    if (!(BigDoubleBridge.ToNew(resource.GetMissing()) >= rawCost))
+                    {
+                        return true;
+                    }
+                }
+                else
+                {
+                    BigDouble quality = BigDoubleBridge.ToNew(resource.quality.AsPercent());
+                    if (!(quality > 0))
+                    {
+                        return true;
+                    }
+                    if (!(BigDoubleBridge.ToNew(resource.quantity) >= rawCost / quality))
+                    {
+                        return true;
+                    }
+                }
+            }
+            affordable = true;
+            return true;
+        }
+
+        private static bool TryGetExpectedLinearSourceCoefficients(
+            ValueModifier modifier,
+            BigDouble value,
+            out BigDouble constant,
+            out BigDouble linear)
+        {
+            constant = value;
+            linear = BigDouble.Zero;
+            if ((object)modifier == null || modifier.IsEmpty())
+            {
+                return true;
+            }
+            BigDouble adjust = BigDoubleBridge.ToNew(modifier.GetRealAdjust());
+            switch (modifier.type)
+            {
+                case ValueModifier.ValueModifierType.Raw:
+                    linear = adjust;
+                    return true;
+                case ValueModifier.ValueModifierType.MultiDiminishing:
+                    linear = value * adjust;
+                    return true;
+                case ValueModifier.ValueModifierType.MultiStacking:
+                    if (adjust == 1)
+                    {
+                        return true;
+                    }
+                    return false;
+                default:
+                    return false;
+            }
+        }
+
+        private static bool TryExpectedLinearMaxAffordable(
+            ResearchSO research,
+            BigDouble startLevel,
+            BigDouble cap,
+            out BigDouble expected)
+        {
+            expected = BigDouble.Zero;
+            if (!(cap > 0))
+            {
+                return true;
+            }
+            var coefficients = new Dictionary<ResourceSO, (BigDouble Constant, BigDouble Linear)>();
+            bool AddSource(ResourceCostList costList, ValueModifier modifier, BigDouble activeLimit)
+            {
+                if (costList == null || costList.costs == null)
+                {
+                    return true;
+                }
+                foreach (ResourceTuple tuple in costList.costs)
+                {
+                    if (tuple.resource == null)
+                    {
+                        continue;
+                    }
+                    BigDouble value = BigDoubleBridge.ToNew(tuple.GetValue());
+                    if (!TryGetExpectedLinearSourceCoefficients(
+                        modifier, value, out BigDouble constant, out BigDouble linear))
+                    {
+                        return false;
+                    }
+                    if (!(constant > 0) && !(linear > 0))
+                    {
+                        continue;
+                    }
+                    if (coefficients.TryGetValue(
+                        tuple.resource, out (BigDouble Constant, BigDouble Linear) current))
+                    {
+                        coefficients[tuple.resource] = (current.Constant + constant, current.Linear + linear);
+                    }
+                    else
+                    {
+                        coefficients[tuple.resource] = (constant, linear);
+                    }
+                }
+                return true;
+            }
+
+            if (!AddSource(research.researchCost, research.researchCostPerLevel, cap))
+            {
+                return false;
+            }
+            if (research.researchCostWedges != null)
+            {
+                foreach (ResourceCostWedge wedge in research.researchCostWedges)
+                {
+                    if (wedge == null || wedge.costList == null)
+                    {
+                        continue;
+                    }
+                    if (wedge.HasMax())
+                    {
+                        return false;
+                    }
+                    if (!AddSource(wedge.costList, wedge.perLevelMod, cap))
+                    {
+                        return false;
+                    }
+                }
+            }
+            if (coefficients.Count == 0)
+            {
+                expected = cap;
+                return true;
+            }
+
+            BigDouble min = cap;
+            foreach (KeyValuePair<ResourceSO, (BigDouble Constant, BigDouble Linear)> pair in coefficients)
+            {
+                ResourceSO resource = pair.Key;
+                BigDouble constant = pair.Value.Constant;
+                BigDouble linear = pair.Value.Linear;
+                BigDouble availableRaw = ExpectedRawAvailable(resource);
+                if (!(availableRaw > 0) || BigDouble.IsNaN(availableRaw))
+                {
+                    expected = BigDouble.Zero;
+                    return true;
+                }
+
+                BigDouble count;
+                if (linear > 0)
+                {
+                    BigDouble a = linear / 2;
+                    BigDouble b = constant + linear * startLevel - linear / 2;
+                    BigDouble disc = b * b + 4 * a * availableRaw;
+                    BigDouble root = disc.sqrt();
+                    if (b >= 0)
+                    {
+                        BigDouble denominator = root + b;
+                        count = denominator > 0
+                            ? (availableRaw * 2 / denominator)
+                            : BigDouble.Zero;
+                    }
+                    else
+                    {
+                        count = (root - b) / (2 * a);
+                    }
+                }
+                else if (constant > 0)
+                {
+                    count = availableRaw / constant;
+                }
+                else
+                {
+                    continue;
+                }
+
+                if (BigDouble.IsNaN(count) || count < 0)
+                {
+                    count = BigDouble.Zero;
+                }
+                count = count.floor();
+                if (count > cap)
+                {
+                    count = cap;
+                }
+
+                bool RawAffordable(BigDouble k)
+                {
+                    BigDouble raw = constant * k
+                        + linear * (k * startLevel + k * (k - BigDouble.One) / 2);
+                    if (resource.bandwidthResource)
+                    {
+                        return BigDoubleBridge.ToNew(resource.GetMissing()) >= raw;
+                    }
+                    BigDouble quality = BigDoubleBridge.ToNew(resource.quality.AsPercent());
+                    if (!(quality > 0))
+                    {
+                        return false;
+                    }
+                    return BigDoubleBridge.ToNew(resource.quantity) >= raw / quality;
+                }
+
+                for (int i = 0; i < 8 && count > 0 && !RawAffordable(count); i++)
+                {
+                    BigDouble raw = constant * count
+                        + linear * (count * startLevel + count * (count - BigDouble.One) / 2);
+                    BigDouble spend;
+                    BigDouble available;
+                    if (resource.bandwidthResource)
+                    {
+                        spend = raw;
+                        available = BigDoubleBridge.ToNew(resource.GetMissing());
+                    }
+                    else
+                    {
+                        BigDouble quality = BigDoubleBridge.ToNew(resource.quality.AsPercent());
+                        if (!(quality > 0))
+                        {
+                            count = BigDouble.Zero;
+                            break;
+                        }
+                        spend = raw / quality;
+                        available = BigDoubleBridge.ToNew(resource.quantity);
+                    }
+                    if (!(available > 0))
+                    {
+                        count = BigDouble.Zero;
+                        break;
+                    }
+                    BigDouble ratio = spend / available;
+                    BigDouble reduced;
+                    if (!(ratio > 1))
+                    {
+                        break;
+                    }
+                    if (BigDouble.IsInfinity(ratio) || BigDouble.IsNaN(ratio))
+                    {
+                        reduced = count - BigDouble.One;
+                    }
+                    else
+                    {
+                        reduced = (count / ratio).floor();
+                        if (!(reduced < count))
+                        {
+                            reduced = count - BigDouble.One;
+                        }
+                    }
+                    if (reduced < 0)
+                    {
+                        reduced = BigDouble.Zero;
+                    }
+                    count = reduced;
+                }
+                if (count > 0 && !RawAffordable(count))
+                {
+                    count = BigDouble.Zero;
+                }
+                for (int i = 0; i < 4; i++)
+                {
+                    BigDouble next = count + BigDouble.One;
+                    if (next > cap || !RawAffordable(next))
+                    {
+                        break;
+                    }
+                    count = next;
+                }
+                min = BigDouble.Min(min, count);
+                if (!(min > 0))
+                {
+                    expected = BigDouble.Zero;
+                    return true;
+                }
+            }
+            expected = BigDouble.Max(BigDouble.Min(min, cap).floor(), BigDouble.Zero);
+            return true;
+        }
+
+        private static void TestAscendResearchSave()
+        {
+            List<ResearchSO> ascends = Resources.FindObjectsOfTypeAll<ResearchSO>()
+                .Where(x => x != null
+                    && x.GetName().IndexOf("Ascend", StringComparison.OrdinalIgnoreCase) >= 0)
+                .OrderBy(x => x.GetName())
+                .ToList();
+            if (ascends.Count == 0)
+            {
+                Skip("ascend research save target missing");
+                return;
+            }
+
+            List<ResourceSnapshot> snapshot = CaptureResources();
+            int originalSelection = GlobalVariables.GetMultiBuy().AsInt();
+            int tested = 0;
+            try
+            {
+                foreach (ResearchSO research in ascends)
+                {
+                    BigDouble originalLevel = ResearchSO_LevelHelpers.GetPurchasedLevels(research);
+                    BigDouble originalQueued = ResearchSO_LevelHelpers.GetQueuedLevelsRaw(research);
+                    BigDouble originalSelfBonus = ResearchSO_LevelHelpers.GetSelfBonusLevels(research);
+                    bool originalDeveloping = research.isDeveloping;
+                    bool originalActive = research.isActive;
+                    int originalMaxLevel = research.maxLevel;
+                    try
+                    {
+                        foreach (int selection in new[]
+                        {
+                            1,
+                            5,
+                            25,
+                            MultiBuy_Helpers.MaxOption
+                        })
+                        {
+                            if (research.IsDeveloping())
+                            {
+                                research.CancelDevelopment();
+                            }
+                            ResearchSO_LevelHelpers.SetLevel(research, originalLevel);
+                            ResearchSO_LevelHelpers.SetQueuedLevels(research, BigDouble.Zero);
+                            ResearchSO_LevelHelpers.SetSelfBonusLevels(research, originalSelfBonus);
+                            research.isDeveloping = false;
+                            research.isActive = false;
+                            research.maxLevel = originalMaxLevel;
+                            foreach (ResourceSO resource in Resources.FindObjectsOfTypeAll<ResourceSO>().Distinct())
+                            {
+                                if (resource != null)
+                                {
+                                    resource.RemoveUsage(research.GetGuid());
+                                }
+                            }
+                            RestoreResources(snapshot);
+                            SetSelection(selection);
+
+                            BigDouble startLevel = ResearchSO_LevelHelpers.GetPurchasedLevels(research)
+                                + ResearchSO_LevelHelpers.GetQueuedLevels(research);
+                            BigDouble levelCap = research.HasMaxLevel()
+                                ? BigDouble.Max(research.maxLevel - startLevel, BigDouble.Zero)
+                                : BigDouble.PositiveInfinity;
+                            bool expectedOk = TryExpectedLinearMaxAffordable(
+                                research, startLevel, levelCap, out BigDouble expectedAffordable);
+                            Check(expectedOk,
+                                $"ascend model unsupported name={research.GetName()} types={string.Join(",", research.researchTypes.Select(t => t?.GetName()))}");
+                            if (!expectedOk)
+                            {
+                                continue;
+                            }
+                            expectedAffordable = BigDouble.Max(
+                                BigDouble.Min(expectedAffordable, levelCap).floor(), BigDouble.Zero);
+
+                            BigDouble actualAffordable = ResearchSO_Helpers.GetMaxAffordableByCost(
+                                research, startLevel, levelCap);
+                            Check(actualAffordable == expectedAffordable,
+                                $"ascend affordable mismatch name={research.GetName()} selection={selection} start={startLevel} actual={actualAffordable} expected={expectedAffordable}");
+
+                            if (expectedAffordable > 0)
+                            {
+                                bool okAffordable = TryExpectedIsAffordable(
+                                    research, startLevel, expectedAffordable, out bool isAffordable);
+                                Check(okAffordable && isAffordable,
+                                    $"ascend expected max not affordable name={research.GetName()} selection={selection} count={expectedAffordable}");
+                                if (expectedAffordable < levelCap)
+                                {
+                                    bool okNext = TryExpectedIsAffordable(
+                                        research, startLevel, expectedAffordable + BigDouble.One, out bool nextAffordable);
+                                    Check(okNext && !nextAffordable,
+                                        $"ascend expected max+1 still affordable name={research.GetName()} selection={selection} count={expectedAffordable + BigDouble.One}");
+                                }
+                            }
+
+                            BigDouble range = BigDouble.Min(
+                                ResearchSO_Helpers.GetMaxWithinDevelopRange(research, startLevel, levelCap),
+                                levelCap).floor();
+                            BigDouble floored = expectedAffordable.floor();
+                            BigDouble expectedSelected;
+                            if (selection <= 1)
+                            {
+                                expectedSelected = BigDouble.Min(BigDouble.One, floored);
+                            }
+                            else if (selection < MultiBuy_Helpers.MaxOption)
+                            {
+                                expectedSelected = BigDouble.Min(
+                                    BigDouble.Max(
+                                        (expectedAffordable * selection / 100.0).floor(),
+                                        BigDouble.Zero),
+                                    floored);
+                            }
+                            else
+                            {
+                                expectedSelected = floored;
+                            }
+                            if (!(expectedAffordable > 0) || !(range > 0))
+                            {
+                                expectedSelected = BigDouble.Zero;
+                            }
+                            else
+                            {
+                                expectedSelected = BigDouble.Max(
+                                    BigDouble.Min(expectedSelected, range).floor(), BigDouble.Zero);
+                            }
+
+                            BigDouble planned = ResearchSO_Helpers.GetPlannedQueueCount(research);
+                            Check(planned == expectedSelected,
+                                $"ascend planned mismatch name={research.GetName()} selection={selection} planned={planned} expected={expectedSelected} affordable={expectedAffordable} range={range} start={startLevel}");
+
+                            BigDouble queueCount = expectedSelected;
+                            ResourceCostList netCost = ResearchSO_Helpers.GetBatchNetCost(
+                                research, startLevel, queueCount);
+                            bool costOk = TryExpectedResearchBatchCost(
+                                research, startLevel, queueCount, out Dictionary<ResourceSO, BigDouble> expectedCost);
+                            string costDetail = string.Empty;
+                            Check(costOk && ExpectedCostsClose(expectedCost, netCost, 1e-9, out costDetail),
+                                $"ascend batch cost mismatch name={research.GetName()} selection={selection} count={queueCount} start={startLevel} detail={costDetail}");
+                            if (queueCount > 0)
+                            {
+                                bool okAffordable = TryExpectedIsAffordable(
+                                    research, startLevel, queueCount, out bool isAffordable);
+                                Check(okAffordable && isAffordable,
+                                    $"ascend queued cost not affordable name={research.GetName()} selection={selection} count={queueCount} start={startLevel}");
+                            }
+
+                            research.QueueDevelopment();
+                            BigDouble queued = ResearchSO_LevelHelpers.GetQueuedLevels(research);
+                            Check(queued == expectedSelected,
+                                $"ascend queued mismatch name={research.GetName()} selection={selection} queued={queued} expected={expectedSelected} affordable={expectedAffordable} range={range} start={startLevel}");
+                            ModLogger.Info(
+                                $"[AscendSave] name={research.GetName()} selection={selection} start={startLevel} affordable={expectedAffordable} range={range} queued={queued} netCost={netCost.Print()}");
+                            tested++;
+                        }
+                    }
+                    finally
+                    {
+                        if (research.IsDeveloping())
+                        {
+                            research.CancelDevelopment();
+                        }
+                        ResearchSO_LevelHelpers.SetLevel(research, originalLevel);
+                        ResearchSO_LevelHelpers.SetQueuedLevels(research, originalQueued);
+                        ResearchSO_LevelHelpers.SetSelfBonusLevels(research, originalSelfBonus);
+                        research.isDeveloping = originalDeveloping;
+                        research.isActive = originalActive;
+                        research.maxLevel = originalMaxLevel;
+                        foreach (ResourceSO resource in Resources.FindObjectsOfTypeAll<ResourceSO>().Distinct())
+                        {
+                            if (resource != null)
+                            {
+                                resource.RemoveUsage(research.GetGuid());
+                            }
+                        }
+                        RestoreResources(snapshot);
+                    }
+                }
+            }
+            finally
+            {
+                SetSelection(originalSelection);
+                RestoreResources(snapshot);
+            }
+            Check(tested == ascends.Count * 4,
+                $"ascend save tested={tested} expected={ascends.Count * 4}");
+        }
+
         private static void TestUpgradeCostScaling()
         {
             int batchMismatches = 0;
@@ -3351,7 +4233,7 @@ namespace OrbQoLMod.Tests
                 int start = upgrade.level + upgrade.queuedLevels;
                 if (start >= int.MaxValue)
                 {
-                    Debug.Log($"[UpgradeScaling] skipped-int-capped name={upgrade.GetName()} level={upgrade.level} queued={upgrade.queuedLevels}");
+                    ModLogger.Info($"[UpgradeScaling] skipped-int-capped name={upgrade.GetName()} level={upgrade.level} queued={upgrade.queuedLevels}");
                     continue;
                 }
                 int batchCount = upgrade.HasFiniteLevels()
@@ -3366,7 +4248,7 @@ namespace OrbQoLMod.Tests
                 if (!CostListsClose(actual50, model50, 0.05))
                 {
                     batchMismatches++;
-                    Debug.Log($"[UpgradeScaling] batch mismatch name={upgrade.GetName()} start={start} maxLevel={upgrade.maxLevel} finite={upgrade.HasFiniteLevels()} count={batchCount} actual={actual50.Print()} model={model50.Print()} per={upgrade.resourceCostModPerLevel.GetValue().modifiers.Select(m=>$"{m.type}:{m.GetRealAdjust()}:{m.order}").Aggregate((a,b)=>a+","+b)} base={upgrade.resourceCost.Print()} first={upgrade.GetLeveledCostList(0).Print()}");
+                    ModLogger.Info($"[UpgradeScaling] batch mismatch name={upgrade.GetName()} start={start} maxLevel={upgrade.maxLevel} finite={upgrade.HasFiniteLevels()} count={batchCount} actual={actual50.Print()} model={model50.Print()} per={upgrade.resourceCostModPerLevel.GetValue().modifiers.Select(m=>$"{m.type}:{m.GetRealAdjust()}:{m.order}").Aggregate((a,b)=>a+","+b)} base={upgrade.resourceCost.Print()} first={upgrade.GetLeveledCostList(0).Print()}");
                 }
 
                 int maxCount = upgrade.HasFiniteLevels()
@@ -3387,90 +4269,257 @@ namespace OrbQoLMod.Tests
                 if (Math.Abs(actualMax - modelMax) > 1)
                 {
                     maxMismatches++;
-                    Debug.Log($"[UpgradeScaling] max mismatch name={upgrade.GetName()} start={start} maxLevel={upgrade.maxLevel} finite={upgrade.HasFiniteLevels()} actual={actualMax} model={modelMax}");
+                    ModLogger.Info($"[UpgradeScaling] max mismatch name={upgrade.GetName()} start={start} maxLevel={upgrade.maxLevel} finite={upgrade.HasFiniteLevels()} actual={actualMax} model={modelMax}");
                 }
             }
             Check(batchMismatches == 0, $"upgrade batch cost mismatches={batchMismatches}");
             Check(maxMismatches == 0, $"upgrade max cost mismatches={maxMismatches}");
         }
 
+        private static bool HasResearchCost(ResearchSO research)
+        {
+            return (research?.researchCost?.costs?.Count ?? 0) > 0
+                || (research?.researchCostWedges?.Count ?? 0) > 0;
+        }
+
+        private static void TestResearchQueueButtonState()
+        {
+            ResearchSO improvedSpeed = Resources.FindObjectsOfTypeAll<ResearchSO>()
+                .FirstOrDefault(x => x != null && x.GetName() == "Improved Speed");
+            if (improvedSpeed != null)
+            {
+                BigDouble level = ResearchSO_LevelHelpers.GetPurchasedLevels(improvedSpeed);
+                if (level > int.MaxValue)
+                {
+                    BigDouble queuedBase = ResearchSO_LevelHelpers.GetQueuedBaseLevel(improvedSpeed);
+                    bool meets = ResearchSO_Helpers.MeetsLevelRequirementsAt(improvedSpeed, queuedBase);
+                    if (!meets)
+                    {
+                        Check(!string.IsNullOrWhiteSpace(improvedSpeed.GetDevelopError()),
+                            $"queue button high-level requirement error empty name={improvedSpeed.GetName()} level={level}");
+                    }
+                    else
+                    {
+                        ModLogger.Info(
+                            $"[QueueButton] improved-speed requirements met at level={level} queuedBase={queuedBase}");
+                    }
+                }
+            }
+
+            ResearchSO target = Resources.FindObjectsOfTypeAll<ResearchSO>()
+                .FirstOrDefault(x => x != null && x.GetName() == "Ascend Scholar");
+            if (target == null)
+            {
+                target = Resources.FindObjectsOfTypeAll<ResearchSO>()
+                    .FirstOrDefault(x => x != null
+                        && HasResearchCost(x)
+                        && !x.IsComplete()
+                        && string.IsNullOrWhiteSpace(x.GetDevelopError()));
+            }
+            if (target == null)
+            {
+                Skip("queue button affordability target missing");
+                return;
+            }
+
+            BigDouble originalLevel = ResearchSO_LevelHelpers.GetPurchasedLevels(target);
+            BigDouble originalQueued = ResearchSO_LevelHelpers.GetQueuedLevelsRaw(target);
+            BigDouble originalSelfBonus = ResearchSO_LevelHelpers.GetSelfBonusLevels(target);
+            bool originalDeveloping = target.isDeveloping;
+            bool originalActive = target.isActive;
+            List<ResourceSnapshot> snapshot = CaptureResources();
+            int originalSelection = GlobalVariables.GetMultiBuy().AsInt();
+            try
+            {
+                if (target.IsDeveloping())
+                {
+                    target.CancelDevelopment();
+                }
+                ResearchSO_LevelHelpers.SetLevel(target, originalLevel);
+                ResearchSO_LevelHelpers.SetQueuedLevels(target, BigDouble.Zero);
+                ResearchSO_LevelHelpers.SetSelfBonusLevels(target, originalSelfBonus);
+                target.isDeveloping = false;
+                target.isActive = false;
+                SetResources(BigDouble.Zero, true);
+                foreach (ResourceSO resource in Resources.FindObjectsOfTypeAll<ResourceSO>().Distinct())
+                {
+                    if (resource == null)
+                    {
+                        continue;
+                    }
+                    resource.ClearUsage();
+                    resource.quality = new ValueModifierRecord(100.0);
+                    if (resource.bandwidthResource)
+                    {
+                        resource.maxQuantity = new ValueModifierRecord(0.0);
+                    }
+                    resource.quantity = global::BigDouble.Zero;
+                }
+                foreach (int selection in new[] { 1, 5, 25, MultiBuy_Helpers.MaxOption })
+                {
+                    SetSelection(selection);
+                    UIResearchItem_RenderContent.ResetCache(target);
+                    BigDouble planned = ResearchSO_Helpers.GetPlannedQueueCount(target);
+                    Check(planned == 0,
+                        $"queue button unaffordable planned={planned} name={target.GetName()} selection={selection}");
+                    Check(!ResearchSO_Helpers.GetDevelopmentCostBig(target).HasEnough(),
+                        $"queue button unaffordable next cost still enough name={target.GetName()} selection={selection}");
+                    Check(UIResearchItem_RenderContent.ShouldGrayOutQueueButton(target),
+                        $"queue button not grayed when unaffordable name={target.GetName()} selection={selection}");
+                }
+
+                RestoreResources(snapshot);
+                SetSelection(1);
+                UIResearchItem_RenderContent.ResetCache(target);
+                BigDouble affordableOne = ResearchSO_Helpers.GetMaxAffordableByCost(
+                    target,
+                    ResearchSO_LevelHelpers.GetPurchasedLevels(target),
+                    BigDouble.PositiveInfinity);
+                BigDouble range = ResearchSO_Helpers.GetMaxWithinDevelopRange(
+                    target,
+                    ResearchSO_LevelHelpers.GetPurchasedLevels(target),
+                    BigDouble.PositiveInfinity);
+                if (affordableOne > 0 && range > 0
+                    && string.IsNullOrWhiteSpace(target.GetDevelopError()))
+                {
+                    Check(!UIResearchItem_RenderContent.ShouldGrayOutQueueButton(target),
+                        $"queue button grayed when affordable name={target.GetName()}");
+                }
+            }
+            finally
+            {
+                if (target.IsDeveloping())
+                {
+                    target.CancelDevelopment();
+                }
+                ResearchSO_LevelHelpers.SetLevel(target, originalLevel);
+                ResearchSO_LevelHelpers.SetQueuedLevels(target, originalQueued);
+                ResearchSO_LevelHelpers.SetSelfBonusLevels(target, originalSelfBonus);
+                target.isDeveloping = originalDeveloping;
+                target.isActive = originalActive;
+                foreach (ResourceSO resource in Resources.FindObjectsOfTypeAll<ResourceSO>().Distinct())
+                {
+                    if (resource != null)
+                    {
+                        resource.RemoveUsage(target.GetGuid());
+                    }
+                }
+                SetSelection(originalSelection);
+                RestoreResources(snapshot);
+                UIResearchItem_RenderContent.ResetCache(target);
+            }
+        }
+
         private static void TestResearchScalingAccuracy()
         {
-            int batchMismatches = 0;
-            foreach (ResearchSO research in Resources.FindObjectsOfTypeAll<ResearchSO>()
-                .Where(x => x != null && x.researchCost != null && x.researchCost.costs.Count > 0)
-                .OrderBy(x => x.GetName()))
-            {
-                int level = ResearchSO_LevelHelpers.GetPurchasedLevels(research).ToInt();
-                if (level > int.MaxValue - 64)
-                {
-                    continue;
-                }
-                ResourceCostList actual50 = new ResourceCostList();
-                for (int i = 0; i < 50; i++)
-                {
-                    actual50 = actual50.Add(research.GetDevelopmentCostAtLevel(level + 1 + i));
-                }
-                ResourceCostList model50 = ResearchSO_Helpers.GetBatchDevelopmentCostBig(
-                    research, level, 50);
-                if (actual50.Print() == model50.Print())
-                {
-                    continue;
-                }
-                batchMismatches++;
-                Debug.Log($"[ResearchScaling] batch mismatch name={research.GetName()} level={level} actual50={actual50.Print()} model50={model50.Print()} types={string.Join(",", research.researchTypes.Select(t => t?.GetName()))}");
-            }
-            Check(batchMismatches == 0, $"research 50-level batch mismatches={batchMismatches}");
+            List<ResearchSO> researches = Resources.FindObjectsOfTypeAll<ResearchSO>()
+                .Where(x => x != null && HasResearchCost(x))
+                .OrderBy(x => x.GetName())
+                .ToList();
 
-            var scales = new[]
+            int batchMismatches = 0;
+            foreach (ResearchSO research in researches)
             {
-                ("1e6", BigDouble.Pow(10, 6)),
-                ("1e12", BigDouble.Pow(10, 12))
-            };
-            int mismatches = 0;
+                BigDouble saved = ResearchSO_LevelHelpers.GetPurchasedLevels(research);
+                foreach (BigDouble start in new BigDouble[]
+                {
+                    BigDouble.Zero,
+                    BigDouble.One,
+                    saved,
+                    BigDouble.Pow(10, 6),
+                    BigDouble.Pow(10, 12),
+                    BigDouble.Pow(10, 18)
+                }.Distinct())
+                {
+                    foreach (int count in new[] { 1, 25 })
+                    {
+                        if (!TryExpectedResearchBatchCost(
+                            research, start, count, out Dictionary<ResourceSO, BigDouble> expected))
+                        {
+                            continue;
+                        }
+                        ResourceCostList model = ResearchSO_Helpers.GetBatchDevelopmentCostBig(
+                            research, start, count);
+                        if (!ExpectedCostsClose(expected, model, 1e-9, out string detail))
+                        {
+                            batchMismatches++;
+                            ModLogger.Info(
+                                $"[ResearchScaling] batch mismatch name={research.GetName()} start={start} count={count} detail={detail} expected={string.Join(",", expected.Select(p => $"{p.Key.GetName()}={p.Value}"))} model={model.Print()}");
+                        }
+                    }
+                }
+            }
+            Check(batchMismatches == 0, $"research batch mismatches={batchMismatches}");
+
+            int affordabilityMismatches = 0;
+            List<ResourceSnapshot> snapshot = CaptureResources();
+            try
+            {
+                void CheckAffordable(string label, ResearchSO research, BigDouble startLevel, BigDouble cap)
+                {
+                    BigDouble ours = ResearchSO_Helpers.GetMaxAffordableByCost(
+                        research, startLevel, cap);
+                    if (BigDouble.IsNaN(ours) || ours < 0)
+                    {
+                        affordabilityMismatches++;
+                        ModLogger.Info($"[ResearchScaling] invalid max name={research.GetName()} scale={label} start={startLevel} ours={ours}");
+                        return;
+                    }
+                    bool okAt = TryExpectedIsAffordable(
+                        research, startLevel, ours, out bool affordableAt);
+                    if (!okAt)
+                    {
+                        return;
+                    }
+                    if (!affordableAt)
+                    {
+                        affordabilityMismatches++;
+                        ModLogger.Info($"[ResearchScaling] overshoot name={research.GetName()} scale={label} start={startLevel} cap={cap} ours={ours}");
+                        return;
+                    }
+                    if (!BigDouble.IsInfinity(ours) && ours < cap)
+                    {
+                        bool okNext = TryExpectedIsAffordable(
+                            research, startLevel, ours + BigDouble.One, out bool affordableNext);
+                        if (okNext && affordableNext)
+                        {
+                            affordabilityMismatches++;
+                            ModLogger.Info($"[ResearchScaling] undershoot name={research.GetName()} scale={label} start={startLevel} cap={cap} ours={ours} nextAffordable=True");
+                        }
+                    }
+                }
+
+                // Real saved levels and resources, including Ascend levels above int.MaxValue.
+                foreach (ResearchSO research in researches)
+                {
+                    BigDouble start = ResearchSO_LevelHelpers.GetPurchasedLevels(research)
+                        + ResearchSO_LevelHelpers.GetQueuedLevels(research);
+                    CheckAffordable("saved", research, start, BigDouble.PositiveInfinity);
+                }
+
+                var scales = new[]
+                {
+                    ("1e6", BigDouble.Pow(10, 6)),
+                    ("1e12", BigDouble.Pow(10, 12)),
+                    ("1e24", BigDouble.Pow(10, 24))
+                };
                 foreach ((string scaleName, BigDouble scale) in scales)
                 {
                     SetResources(scale, true);
-                    int diagnosed = 0;
-                    foreach (ResearchSO research in Resources.FindObjectsOfTypeAll<ResearchSO>()
-                    .Where(x => x != null && x.researchCost != null && x.researchCost.costs.Count > 0)
-                    .OrderBy(x => x.GetName()))
-                {
-                    int startLevel = ResearchSO_LevelHelpers.GetPurchasedLevels(research).ToInt()
-                        + ResearchSO_LevelHelpers.GetQueuedLevels(research).ToInt();
-                    if (startLevel > int.MaxValue - 300)
+                    foreach (ResearchSO research in researches)
                     {
-                        continue;
-                    }
-                    int actual = ActualResearchMax(research, startLevel, 256);
-                    int ours = ResearchSO_Helpers.GetMaxAffordableByCost(
-                        research, startLevel, 256).ToInt();
-                    if (Math.Abs(ours - actual) <= 1)
-                    {
-                        continue;
-                    }
-                    mismatches++;
-                    Debug.Log($"[ResearchScaling] mismatch name={research.GetName()} scale={scaleName} start={startLevel} actual={actual} ours={ours} types={string.Join(",", research.researchTypes.Select(t => t?.GetName()))}");
-                    if (diagnosed++ < 3)
-                    {
-                        ResourceCostList one = ResearchSO_Helpers.GetBatchDevelopmentCostBig(research, startLevel, BigDouble.One);
-                        ResourceCostList two = ResearchSO_Helpers.GetBatchDevelopmentCostBig(research, startLevel, BigDouble.Two);
-                        Debug.Log($"[ResearchScaling] diag one={one.Print()} two={two.Print()} vanillaNext={research.GetDevelopmentCostAtLevel(startLevel + 1).Print()} perLevel={research.researchCostPerLevel} perLevelEmpty={research.researchCostPerLevel.IsEmpty()}");
-                        foreach (ResourceTuple cost in research.researchCost.costs)
-                        {
-                            Debug.Log($"[ResearchScaling] diag resource={cost.resource.GetName()} bw={cost.resource.bandwidthResource} qty={BigDoubleBridge.ToNew(cost.resource.quantity)} missing={BigDoubleBridge.ToNew(cost.resource.GetMissing())} qual={BigDoubleBridge.ToNew(cost.resource.quality.AsPercent())} spend={BigDoubleBridge.ToNew(cost.resource.GetTrueSpend(cost.GetValue()))} maxSpends={cost.resource.GetMaxSpends(cost.GetValue())}");
-                        }
-                        if (research.researchCostWedges != null)
-                        {
-                            foreach (ResourceCostWedge wedge in research.researchCostWedges)
-                            {
-                                Debug.Log($"[ResearchScaling] diag wedge max={wedge.HasMax()} costs={wedge.costList?.Print() ?? "null"}");
-                            }
-                        }
+                        BigDouble start = ResearchSO_LevelHelpers.GetPurchasedLevels(research)
+                            + ResearchSO_LevelHelpers.GetQueuedLevels(research);
+                        CheckAffordable(scaleName, research, start, BigDouble.PositiveInfinity);
+                        CheckAffordable(scaleName + "-cap256", research, start, 256);
                     }
                 }
             }
-            Check(mismatches == 0, $"research scaling mismatches={mismatches}");
+            finally
+            {
+                RestoreResources(snapshot);
+            }
+            Check(affordabilityMismatches == 0, $"research affordability mismatches={affordabilityMismatches}");
 
             int requirementMismatches = 0;
             const int RequirementWindow = 256;
@@ -3478,15 +4527,12 @@ namespace OrbQoLMod.Tests
                 .Where(x => x != null && x.levelPrerequisites?.prerequisites?.Count > 0)
                 .OrderBy(x => x.GetName()))
             {
-                int start = ResearchSO_LevelHelpers.GetPurchasedLevels(research).ToInt();
-                if (start > int.MaxValue - RequirementWindow - 2)
-                {
-                    continue;
-                }
-                int forwardMax = start;
+                BigDouble start = ResearchSO_LevelHelpers.GetPurchasedLevels(research);
+                BigDouble forwardMax = start;
                 for (int i = 0; i <= RequirementWindow; i++)
                 {
-                    if (!ResearchSO_Helpers.MeetsLevelRequirementsAt(research, start + i))
+                    if (!ResearchSO_Helpers.MeetsLevelRequirementsAt(
+                        research, start + i))
                     {
                         break;
                     }
@@ -3502,18 +4548,19 @@ namespace OrbQoLMod.Tests
                     }
                 }
                 else if (!BigDouble.IsInfinity(exclusiveMax)
-                    && Math.Abs(exclusiveMax.ToInt() - forwardMax) <= 1)
+                    && BigDouble.Abs(exclusiveMax - forwardMax) <= BigDouble.One)
                 {
                     continue;
                 }
                 if (forwardMax >= start + RequirementWindow
-                    && (BigDouble.IsInfinity(exclusiveMax) || exclusiveMax > start + RequirementWindow))
+                    && (BigDouble.IsInfinity(exclusiveMax)
+                        || exclusiveMax > start + RequirementWindow))
                 {
                     continue;
                 }
 
                 requirementMismatches++;
-                Debug.Log($"[ResearchScaling] requirement mismatch name={research.GetName()} start={start} forwardMax={forwardMax} exclusiveMax={exclusiveMax} types={string.Join(",", research.researchTypes.Select(t => t?.GetName()))}");
+                ModLogger.Info($"[ResearchScaling] requirement mismatch name={research.GetName()} start={start} forwardMax={forwardMax} exclusiveMax={exclusiveMax} types={string.Join(",", research.researchTypes.Select(t => t?.GetName()))}");
             }
             Check(requirementMismatches == 0, $"research requirement mismatches={requirementMismatches}");
         }
@@ -3575,7 +4622,7 @@ namespace OrbQoLMod.Tests
                     $"bonus-level display mismatch displayed={displayedLevel}");
                 Check(ResearchSO_LevelHelpers.GetQueuedTotalLevel(research) == 3500,
                     $"bonus-level queued total mismatch total={ResearchSO_LevelHelpers.GetQueuedTotalLevel(research)}");
-                Debug.Log($"[MultiBuyTest] research-bonus queued={queued} displayed={displayedLevel} total={ResearchSO_LevelHelpers.GetQueuedTotalLevel(research)}");
+                ModLogger.Info($"[MultiBuyTest] research-bonus queued={queued} displayed={displayedLevel} total={ResearchSO_LevelHelpers.GetQueuedTotalLevel(research)}");
             }
             catch (Exception exception)
             {
@@ -3605,6 +4652,112 @@ namespace OrbQoLMod.Tests
                     type.maxInvestmentLevel.Clear();
                     type.maxInvestmentLevel.SetBase(value);
                 }
+                InflateResources();
+            }
+        }
+
+        private static void TestResearchQueuePercentageCap()
+        {
+            ResearchSO research = Resources.FindObjectsOfTypeAll<ResearchSO>()
+                .FirstOrDefault(x => x != null
+                    && x.researchCostWedges != null
+                    && x.researchCostWedges.Count > 0
+                    && x.GetName().IndexOf("Ascend", StringComparison.OrdinalIgnoreCase) >= 0);
+            if (research == null)
+            {
+                Skip("research percentage cap target missing");
+                return;
+            }
+
+            BigDouble originalLevel = ResearchSO_LevelHelpers.GetPurchasedLevels(research);
+            BigDouble originalQueued = ResearchSO_LevelHelpers.GetQueuedLevelsRaw(research);
+            bool originalDeveloping = research.isDeveloping;
+            bool originalActive = research.isActive;
+            int originalMaxLevel = research.maxLevel;
+            int originalSelection = GlobalVariables.GetMultiBuy().AsInt();
+            global::BigDouble originalBase = research.baseLevels.GetValue();
+            global::BigDouble originalBonus = research.bonusLevels.GetValue();
+            global::BigDouble originalLeeway = research.leewayPoints.GetValue();
+            global::BigDouble originalMaxLevelCap = research.maxLevelCap.GetValue();
+            var originalTypeLevels = research.researchTypes
+                .Select(type => (Type: type, Value: type.maxInvestmentLevel.GetValue()))
+                .ToList();
+            try
+            {
+                if (research.IsDeveloping())
+                {
+                    research.CancelDevelopment();
+                }
+
+                SetResources(1000000, true);
+                SetSelection(5);
+                research.maxLevel = 0;
+                research.baseLevels.Clear();
+                research.baseLevels.SetBase(0);
+                research.bonusLevels.Clear();
+                research.bonusLevels.SetBase(0);
+                research.leewayPoints.Clear();
+                research.leewayPoints.SetBase(0);
+                research.maxLevelCap.Clear();
+                research.maxLevelCap.SetBase(1800);
+                foreach (ResearchTypeSO type in research.researchTypes)
+                {
+                    type.maxInvestmentLevel.Clear();
+                    type.maxInvestmentLevel.SetBase(0);
+                }
+
+                ResearchSO_LevelHelpers.SetLevel(research, 1000);
+                ResearchSO_LevelHelpers.SetQueuedLevels(research, BigDouble.Zero);
+                research.isDeveloping = false;
+                research.isActive = false;
+
+                BigDouble range = ResearchSO_Helpers.GetMaxWithinDevelopRange(
+                    research, BigDoubleBridge.ToNew(1000), BigDouble.PositiveInfinity);
+                if (!(range > 0) || BigDouble.IsInfinity(range))
+                {
+                    Skip($"research percentage cap range unusable range={range}");
+                    return;
+                }
+                BigDouble expected = range;
+                research.QueueDevelopment();
+                BigDouble queued = ResearchSO_LevelHelpers.GetQueuedLevels(research);
+                Check(range > 0, $"research percentage cap range={range} expected positive");
+                Check(expected <= range && expected > 0,
+                    $"research percentage cap expected={expected} was not within range={range} (selection={GlobalVariables.GetMultiBuy().AsInt()})");
+                Check(queued == expected,
+                    $"research percentage cap queued={queued} expected={expected} range={range}");
+                ModLogger.Info(
+                    $"[MultiBuyTest] research-percent-cap name={research.GetName()} range={range} queued={queued}");
+            }
+            catch (Exception exception)
+            {
+                Fail("research percentage cap threw " + exception);
+            }
+            finally
+            {
+                if (research.IsDeveloping())
+                {
+                    research.CancelDevelopment();
+                }
+                ResearchSO_LevelHelpers.SetLevel(research, originalLevel);
+                ResearchSO_LevelHelpers.SetQueuedLevels(research, originalQueued);
+                research.isDeveloping = originalDeveloping;
+                research.isActive = originalActive;
+                research.maxLevel = originalMaxLevel;
+                research.baseLevels.Clear();
+                research.baseLevels.SetBase(originalBase);
+                research.bonusLevels.Clear();
+                research.bonusLevels.SetBase(originalBonus);
+                research.leewayPoints.Clear();
+                research.leewayPoints.SetBase(originalLeeway);
+                research.maxLevelCap.Clear();
+                research.maxLevelCap.SetBase(originalMaxLevelCap);
+                foreach ((ResearchTypeSO type, global::BigDouble value) in originalTypeLevels)
+                {
+                    type.maxInvestmentLevel.Clear();
+                    type.maxInvestmentLevel.SetBase(value);
+                }
+                SetSelection(originalSelection);
                 InflateResources();
             }
         }
@@ -3648,10 +4801,10 @@ namespace OrbQoLMod.Tests
                     if (model != null)
                     {
                         BigDouble gainedLevels = model.FindAffordable(
-                            BigDouble.Zero, quantity, BigDouble.PositiveInfinity).Count;
+                            BigDouble.Zero, quantity).Count;
                         Check(gainedLevels > 0,
                             $"advancement cap {name} gained no levels max={maxQuantity} quantity={quantity}");
-                        Debug.Log($"[MultiBuyTest] advancement-cap {name} max={maxQuantity} gained={gainedLevels}");
+                        ModLogger.Info($"[MultiBuyTest] advancement-cap {name} max={maxQuantity} gained={gainedLevels}");
                     }
                     probe.maxQuantity.Remove(capGuid);
                 }
@@ -3687,7 +4840,7 @@ namespace OrbQoLMod.Tests
                 Check(capped ? ours >= 1000 : Math.Abs(ours - vanilla) <= 1,
                     $"accuracy research scale={scaleName} vanilla={vanilla} ours={ours}");
                 double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Debug.Log($"[MultiBuyAccuracy] research scale={scaleName} vanilla={vanilla} ours={ours} ms={ms:F3}");
+                ModLogger.Info($"[MultiBuyAccuracy] research scale={scaleName} vanilla={vanilla} ours={ours} ms={ms:F3}");
             }
             finally
             {
@@ -3715,6 +4868,398 @@ namespace OrbQoLMod.Tests
             return count;
         }
 
+        private sealed class XpResourceSnapshot
+        {
+            public ResourceSO Resource;
+            public global::BigDouble Quantity;
+            public global::BigDouble LifetimeQuantity;
+            public global::BigDouble AppliedLevels;
+            public double MaxBase;
+            public List<(ValueModifier Modifier, ModifierRecord.ModifierType Type)> MaxModifiers;
+            public ValueModifierRecord LevelVariableRecord;
+            public double LevelVariableBase;
+            public List<(ValueModifier Modifier, ModifierRecord.ModifierType Type)> LevelVariableModifiers;
+        }
+
+        private static XpResourceSnapshot CaptureXpResource(ResourceSO resource)
+        {
+            BigDouble applied = ResourceSO_Helpers.GetAppliedLevels(resource);
+            return new XpResourceSnapshot
+            {
+                Resource = resource,
+                Quantity = resource.quantity,
+                LifetimeQuantity = resource.lifetimeQuantity,
+                AppliedLevels = applied,
+                MaxBase = resource.maxQuantity.baseValue,
+                MaxModifiers = resource.maxQuantity.GetAllModifiersTyped().ToList(),
+                LevelVariableRecord = resource.levelVariable?.value,
+                LevelVariableBase = resource.levelVariable?.value.baseValue ?? 0,
+                LevelVariableModifiers = resource.levelVariable?.value.GetAllModifiersTyped().ToList()
+                    ?? new List<(ValueModifier Modifier, ModifierRecord.ModifierType Type)>()
+            };
+        }
+
+        private static void RestoreXpResource(XpResourceSnapshot snapshot)
+        {
+            ResourceSO resource = snapshot.Resource;
+            if (resource == null)
+            {
+                return;
+            }
+            resource.quantity = snapshot.Quantity;
+            resource.lifetimeQuantity = snapshot.LifetimeQuantity;
+            resource.maxQuantity.Clear();
+            resource.maxQuantity.SetBase(new global::BigDouble(snapshot.MaxBase));
+            foreach ((ValueModifier modifier, ModifierRecord.ModifierType type) in snapshot.MaxModifiers)
+            {
+                resource.maxQuantity.Add(modifier, type);
+            }
+            if (snapshot.LevelVariableRecord != null)
+            {
+                snapshot.LevelVariableRecord.Clear();
+                snapshot.LevelVariableRecord.SetBase(new global::BigDouble(snapshot.LevelVariableBase));
+                foreach ((ValueModifier modifier, ModifierRecord.ModifierType type) in snapshot.LevelVariableModifiers)
+                {
+                    snapshot.LevelVariableRecord.Add(modifier, type);
+                }
+            }
+            ResourceSO_Helpers.SetAppliedLevels(resource, snapshot.AppliedLevels);
+        }
+
+        private static BigDouble ExpectedLinearXpCost(
+            BigDouble baseCost, BigDouble slope, BigDouble startLevel, BigDouble count)
+        {
+            if (!(count > 0))
+            {
+                return BigDouble.Zero;
+            }
+            return baseCost * count
+                + slope * (count * startLevel + count * (count - BigDouble.One) / 2);
+        }
+
+        private static BigDouble ExpectedLinearXpCount(
+            BigDouble baseCost, BigDouble slope, BigDouble startLevel, BigDouble available)
+        {
+            if (!(slope > 0) || !(available > 0))
+            {
+                return BigDouble.Zero;
+            }
+            BigDouble b = baseCost + slope * (startLevel > 0.5
+                ? startLevel - 0.5
+                : BigDouble.Zero);
+            if (!(b > 0))
+            {
+                return BigDouble.Zero;
+            }
+            BigDouble root = (b * b + 2 * slope * available).sqrt();
+            BigDouble count = BigDouble.Floor(2 * available / (b + root));
+            return count > 0 ? count : BigDouble.Zero;
+        }
+
+        private static void TestResourceXpLevelUp()
+        {
+            ResourceSO target = Resources.FindObjectsOfTypeAll<ResourceSO>()
+                .Where(x => x != null && x.IsExperience())
+                .Distinct()
+                .OrderByDescending(x => (x.GetName() ?? string.Empty)
+                    .IndexOf("Wizardry Xp", StringComparison.OrdinalIgnoreCase) >= 0 ? 1 : 0)
+                .ThenBy(x => x.GetName())
+                .FirstOrDefault();
+            if (target == null)
+            {
+                Skip("experience resource missing");
+                return;
+            }
+
+            foreach (ResourceSO experience in Resources.FindObjectsOfTypeAll<ResourceSO>()
+                .Where(x => x != null && x.IsExperience())
+                .Distinct()
+                .OrderBy(x => x.GetName()))
+            {
+                BigDouble loadedQty = BigDoubleBridge.ToNew(experience.quantity);
+                BigDouble loadedMax = BigDoubleBridge.ToNew(experience.maxQuantity.GetValue());
+                Check(loadedQty <= loadedMax,
+                    $"xp load over cap name={experience.GetName()} qty={loadedQty} max={loadedMax}");
+            }
+
+            ResourceSO casting = Resources.FindObjectsOfTypeAll<ResourceSO>()
+                .FirstOrDefault(x => x != null && x.IsExperience() && x.GetName() == "Casting Xp");
+            if (casting != null)
+            {
+                XpResourceSnapshot castingSnapshot = CaptureXpResource(casting);
+                try
+                {
+                    RestoreXpResource(castingSnapshot);
+                    BigDouble castingLevel = ResourceSO_Helpers.GetAppliedLevels(casting);
+                    casting.maxQuantity.Clear();
+                    casting.maxQuantity.SetBase(new global::BigDouble(1500));
+                    casting.maxQuantity.Add(
+                        casting.maxQuantityLevelMods
+                            .MultiplyScalar(BigDoubleBridge.ToOld(castingLevel))
+                            .SetReference(casting));
+                    BigDouble castingMax = BigDoubleBridge.ToNew(casting.maxQuantity.GetValue());
+                    BigDouble castingGain = castingMax * 5;
+                    for (int round = 0; round < 3; round++)
+                    {
+                        casting.quantity = BigDoubleBridge.ToOld(
+                            BigDoubleBridge.ToNew(casting.quantity) + castingGain);
+                        casting.CheckIfLeveledUp();
+                        BigDouble castingQty = BigDoubleBridge.ToNew(casting.quantity);
+                        BigDouble castingMaxNow = BigDoubleBridge.ToNew(casting.maxQuantity.GetValue());
+                        BigDouble castingLevelNow = ResourceSO_Helpers.GetAppliedLevels(casting);
+                        BigDouble castingOffset = ResourceSO_Helpers.GetAppliedLevelOffset(casting);
+                        Check(castingQty > 0,
+                            $"xp casting zeroed round={round} qty={castingQty} max={castingMaxNow} level={castingLevelNow} offset={castingOffset}");
+                        Check(castingQty <= castingMaxNow,
+                            $"xp casting overshoot round={round} qty={castingQty} max={castingMaxNow} level={castingLevelNow} offset={castingOffset}");
+                        if (castingLevel + castingGain == castingLevel)
+                        {
+                            Check(castingLevelNow == castingLevel,
+                                $"xp casting level changed unrepresentable round={round} old={castingLevel} now={castingLevelNow}");
+                            Check(castingOffset > 0,
+                                $"xp casting offset not preserved round={round} offset={castingOffset}");
+                        }
+                    }
+                }
+                finally
+                {
+                    RestoreXpResource(castingSnapshot);
+                }
+            }
+
+            XpResourceSnapshot snapshot = CaptureXpResource(target);
+            try
+            {
+                BigDouble originalLevel = snapshot.AppliedLevels;
+                BigDouble originalQuantity = BigDoubleBridge.ToNew(snapshot.Quantity);
+                BigDouble originalMax = BigDoubleBridge.ToNew(target.maxQuantity.GetValue());
+                ScalingModel model = ScalingModel.TryCreateForResource(
+                    target, originalMax, "resource xp levelup test");
+                if (model == null || !model.Name.StartsWith("Linear raw=", StringComparison.Ordinal))
+                {
+                    Skip($"experience resource model unsupported name={target.GetName()} model={model?.Name}");
+                    return;
+                }
+
+                BigDouble baseCost = model.BaseCostForTests;
+                BigDouble slope = model.SlopeForTests;
+                if (!(slope > 0))
+                {
+                    Skip($"experience resource slope unsupported name={target.GetName()}");
+                    return;
+                }
+
+                BigDouble unitCost = model.RawCostAt(originalLevel);
+
+                // Partial level remainder must be preserved, not zeroed.
+                {
+                    RestoreXpResource(snapshot);
+                    BigDouble gain = unitCost * 3 + unitCost / 2;
+                    BigDouble available = originalQuantity + gain;
+                    BigDouble expectedCount = ExpectedLinearXpCount(
+                        baseCost, slope, originalLevel, available);
+                    BigDouble expectedCost = ExpectedLinearXpCost(
+                        baseCost, slope, originalLevel, expectedCount);
+                    BigDouble expectedRemainder = available - expectedCost;
+                    target.quantity = BigDoubleBridge.ToOld(available);
+                    target.CheckIfLeveledUp();
+                    BigDouble actualQuantity = BigDoubleBridge.ToNew(target.quantity);
+                    BigDouble actualMax = BigDoubleBridge.ToNew(target.maxQuantity.GetValue());
+                    Check(expectedCount > 0, $"xp partial expected count={expectedCount}");
+                    Check(expectedRemainder > 0,
+                        $"xp partial expected remainder={expectedRemainder} available={available}");
+                    Check(actualQuantity > 0,
+                        $"xp partial zeroed name={target.GetName()} expectedRemainder={expectedRemainder}");
+                    Check(actualQuantity < actualMax,
+                        $"xp partial overshoot name={target.GetName()} quantity={actualQuantity} max={actualMax}");
+                    BigDouble diff = BigDouble.Abs(actualQuantity - expectedRemainder);
+                    BigDouble scale = BigDouble.Max(expectedRemainder, BigDouble.One);
+                    Check(diff / scale < 1e-9,
+                        $"xp partial remainder name={target.GetName()} actual={actualQuantity} expected={expectedRemainder}");
+                }
+                if (target.IsExperience())
+                {
+                    RestoreXpResource(snapshot);
+                }
+
+                // Unrepresentable level increment must still consume XP and keep full level offset.
+                {
+                    RestoreXpResource(snapshot);
+                    BigDouble gain = unitCost * 1000 + unitCost / 4;
+                    BigDouble available = originalQuantity + gain;
+                    BigDouble expectedCount = ExpectedLinearXpCount(
+                        baseCost, slope, originalLevel, available);
+                    BigDouble expectedCost = ExpectedLinearXpCost(
+                        baseCost, slope, originalLevel, expectedCount);
+                    BigDouble expectedRemainder = available - expectedCost;
+                    target.quantity = BigDoubleBridge.ToOld(available);
+                    target.CheckIfLeveledUp();
+                    BigDouble actualQuantity = BigDoubleBridge.ToNew(target.quantity);
+                    BigDouble actualMax = BigDoubleBridge.ToNew(target.maxQuantity.GetValue());
+                    BigDouble applied = ResourceSO_Helpers.GetAppliedLevels(target);
+                    BigDouble offset = ResourceSO_Helpers.GetAppliedLevelOffset(target);
+                    bool unrepresentable = originalLevel + expectedCount == originalLevel;
+                    Check(actualQuantity > 0 && actualQuantity < actualMax,
+                        $"xp offset overshoot/zero name={target.GetName()} qty={actualQuantity} max={actualMax}");
+                    BigDouble diff = BigDouble.Abs(actualQuantity - expectedRemainder);
+                    Check(diff / BigDouble.Max(expectedRemainder, BigDouble.One) < 1e-9,
+                        $"xp offset remainder name={target.GetName()} actual={actualQuantity} expected={expectedRemainder}");
+                    if (unrepresentable)
+                    {
+                        Check(offset == expectedCount,
+                            $"xp offset not full name={target.GetName()} offset={offset} expected={expectedCount}");
+                        Check(applied == originalLevel,
+                            $"xp offset level changed unexpectedly name={target.GetName()} applied={applied} original={originalLevel}");
+                    }
+                    else
+                    {
+                        Check(applied > originalLevel,
+                            $"xp representable level not advanced name={target.GetName()} applied={applied} original={originalLevel}");
+                    }
+                }
+
+                // Large screenshot-sized gain (3.89e27 XP): consume accurately and do not zero.
+                {
+                    RestoreXpResource(snapshot);
+                    BigDouble gain = BigDouble.Pow(10, 27) * 3.89;
+                    BigDouble available = originalQuantity + gain;
+                    BigDouble expectedCount = ExpectedLinearXpCount(
+                        baseCost, slope, originalLevel, available);
+                    BigDouble expectedCost = ExpectedLinearXpCost(
+                        baseCost, slope, originalLevel, expectedCount);
+                    BigDouble expectedRemainder = available - expectedCost;
+                    target.quantity = BigDoubleBridge.ToOld(available);
+                    long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                    target.CheckIfLeveledUp();
+                    double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started)
+                        * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                    BigDouble actualQuantity = BigDoubleBridge.ToNew(target.quantity);
+                    BigDouble actualMax = BigDoubleBridge.ToNew(target.maxQuantity.GetValue());
+                    BigDouble diff = BigDouble.Abs(actualQuantity - expectedRemainder);
+                    Check(actualQuantity >= 0,
+                        $"xp large negative name={target.GetName()} expectedRemainder={expectedRemainder}");
+                    Check(actualQuantity < actualMax,
+                        $"xp large overshoot name={target.GetName()} qty={actualQuantity} max={actualMax}");
+                    if (expectedRemainder > available / 1e12)
+                    {
+                        Check(actualQuantity > 0,
+                            $"xp large zeroed name={target.GetName()} expectedRemainder={expectedRemainder}");
+                        Check(diff / BigDouble.Max(expectedRemainder, BigDouble.One) < 1e-8,
+                            $"xp large remainder name={target.GetName()} actual={actualQuantity} expected={expectedRemainder}");
+                    }
+                    Check(ms < 250.0, $"xp large levelup slow name={target.GetName()} ms={ms:F2}");
+                    ModLogger.Info(
+                        $"[ResourceXp] name={target.GetName()} start={originalLevel} gain={gain} expectedLevels={expectedCount} remainder={actualQuantity} max={actualMax} ms={ms:F2}");
+                }
+
+                // Real save-1 path: buy max on a Wizardry attribute and complete
+                // it, then verify affected XP bars stay in-range across rounds.
+                StructureSO attribute = Resources.FindObjectsOfTypeAll<StructureSO>()
+                    .FirstOrDefault(x => x != null && x.GetName() == "Resilience");
+                if (attribute != null
+                    && StructureSO_LevelHelpers.GetQuantity(attribute) > BigDouble.Pow(10, 30))
+                {
+                    List<ResourceSO> allExperience = Resources.FindObjectsOfTypeAll<ResourceSO>()
+                        .Where(r => r != null && r.IsExperience())
+                        .Distinct()
+                        .OrderBy(r => r.GetName())
+                        .ToList();
+                    List<XpResourceSnapshot> xpSnapshots = allExperience
+                        .Select(CaptureXpResource)
+                        .ToList();
+                    List<ResourceSnapshot> resourceSnapshot = CaptureResources();
+                    BigDouble savedAttrQuantity = StructureSO_LevelHelpers.GetQuantity(attribute);
+                    BigDouble savedAttrQueued = StructureSO_LevelHelpers.GetQueuedQuantity(attribute);
+                    BigDouble savedAttrBonus = StructureSO_LevelHelpers.GetSelfBonusLevels(attribute);
+                    int savedSelection = GlobalVariables.GetMultiBuy().AsInt();
+                    NumberVariable attributesDeveloped = Player.GetAttributesDeveloped();
+                    BigDouble originalAttributes = BigDoubleBridge.ToNew(attributesDeveloped.value);
+                    var advancementSnapshots = AdvancementSO.All
+                        .Where(x => x != null)
+                        .Select(x => new
+                        {
+                            Advancement = x,
+                            Xp = BigDoubleBridge.ToNew(x.xp),
+                            Levels = BigDoubleBridge.ToNew(x.levels),
+                            ContainerXp = BigDoubleBridge.ToNew(x.xpContainer.GetExperience()),
+                            ContainerLevel = x.xpContainer.GetExperienceLevel()
+                        })
+                        .ToList();
+                    try
+                    {
+                        SetSelection(MultiBuy_Helpers.MaxOption);
+                        for (int round = 0; round < 3; round++)
+                        {
+                            ResetActionQueue();
+                            BigDouble beforeQueued = StructureSO_LevelHelpers.GetQueuedQuantity(attribute);
+                            attribute.Purchase(false);
+                            BigDouble queued = StructureSO_LevelHelpers.GetQueuedQuantity(attribute) - beforeQueued;
+                            Check(queued > BigDouble.Zero,
+                                $"xp real attribute purchase queued none round={round}");
+                            StructureSO_Helpers.CompleteBatchBig(attribute, queued, true);
+                            foreach (ResourceSO r in allExperience)
+                            {
+                                if (r.GetName() != "Orb Xp" && r.GetName() != "Wizardry Xp")
+                                {
+                                    continue;
+                                }
+                                BigDouble qty = BigDoubleBridge.ToNew(r.quantity);
+                                BigDouble max = BigDoubleBridge.ToNew(r.maxQuantity.GetValue());
+                                BigDouble levels = ResourceSO_Helpers.GetAppliedLevels(r);
+                                BigDouble offset = ResourceSO_Helpers.GetAppliedLevelOffset(r);
+                                XpResourceSnapshot old = xpSnapshots.First(s => s.Resource == r);
+                                Check(qty < max,
+                                    $"xp real over cap name={r.GetName()} round={round} qty={qty} max={max} levels={levels} offset={offset}");
+                                Check(qty > 0,
+                                    $"xp real zeroed name={r.GetName()} round={round} qty={qty} max={max} levels={levels} offset={offset}");
+                                Check(
+                                    BigDoubleBridge.ToNew(levels).log10().ToDouble()
+                                        > BigDoubleBridge.ToNew(old.AppliedLevels).log10().ToDouble(),
+                                    $"xp real levels not advanced name={r.GetName()} round={round} old={old.AppliedLevels} now={levels} qty={qty} max={max}");
+                                ModLogger.Info(
+                                    $"[ResourceXp] real round={round} exp={r.GetName()} qty={qty} max={max} levels={levels} offset={offset}");
+                            }
+                        }
+                    }
+                    finally
+                    {
+                        SetSelection(savedSelection);
+                        ResetActionQueue();
+                        StructureSO_LevelHelpers.SetQuantity(attribute, savedAttrQuantity);
+                        StructureSO_LevelHelpers.SetQueuedQuantity(attribute, savedAttrQueued);
+                        StructureSO_LevelHelpers.SetSelfBonusLevels(attribute, savedAttrBonus);
+                        StructureSO_Helpers.SetBuffer(attribute, BigDouble.Zero);
+                        attribute.ApplyDrain();
+                        attribute.ApplyRankEffects();
+                        attribute.ApplyRankCostMods();
+                        attributesDeveloped.ClearStackedEffects();
+                        UINumberVariableAdjuster_Helpers.SetValue(attributesDeveloped, originalAttributes);
+                        foreach (var advSnap in advancementSnapshots)
+                        {
+                            AdvancementSO advancement = advSnap.Advancement;
+                            advancement.levels = BigDoubleBridge.ToOld(advSnap.Levels);
+                            advancement.xp = BigDoubleBridge.ToOld(advSnap.Xp);
+                            advancement.xpContainer.SetLevel(advSnap.ContainerLevel);
+                            BigDouble currentContainerXp = BigDoubleBridge.ToNew(
+                                advancement.xpContainer.GetExperience());
+                            advancement.xpContainer.GainExperience(
+                                BigDoubleBridge.ToOld(advSnap.ContainerXp - currentContainerXp));
+                            advancement.ApplyEffects();
+                        }
+                        RestoreResources(resourceSnapshot);
+                        foreach (XpResourceSnapshot xpSnap in xpSnapshots)
+                        {
+                            RestoreXpResource(xpSnap);
+                        }
+                    }
+                }
+            }
+            finally
+            {
+                RestoreXpResource(snapshot);
+            }
+        }
+
         private static void TestResolveMath()
         {
             int original = MultiBuy_Helpers.Selection;
@@ -3739,6 +5284,13 @@ namespace OrbQoLMod.Tests
                 Check(MultiBuy_Helpers.ResolveFloor(19.9) == 19, "resolve floor max");
                 SetSelection(1);
                 Check(MultiBuy_Helpers.ResolveFloor(0.5) == 0, "resolve floor one unaffordable");
+                BigDouble highOwned = BigDouble.Pow(10, 18);
+                BigDouble highBudget = BigDouble.sumArithmeticSeries(
+                    10, BigDouble.Zero, BigDouble.Two, highOwned);
+                BigDouble highCount = BigDouble.affordArithmeticSeries(
+                    highBudget, BigDouble.Zero, BigDouble.Two, highOwned);
+                Check(highCount == 10,
+                    $"resolve high arithmetic count={highCount} expected=10");
             }
             finally
             {
@@ -3909,6 +5461,67 @@ namespace OrbQoLMod.Tests
 
             RunSelections("Equipment.UnEquip", selection => manager.UnEquipItem(equipment));
             RunSelections("Equipment.Equip", selection => manager.EquipItem(equipment));
+
+            EquipmentSO bandwidthEquipment = manager.equippedEquipment.ToList()
+                .FirstOrDefault(x => x != null
+                    && x.GetUsageCost()?.costs != null
+                    && x.GetUsageCost().costs.Any(c => c.resource != null
+                        && c.resource.bandwidthResource)
+                    && x.GetMaxLevel() > manager.equippedEquipment.GetStacks(x))
+                ?? Resources.FindObjectsOfTypeAll<EquipmentSO>()
+                    .FirstOrDefault(x => x != null
+                        && x.GetUsageCost()?.costs != null
+                        && x.GetUsageCost().costs.Any(c => c.resource != null
+                            && c.resource.bandwidthResource)
+                        && x.GetMaxLevel() > manager.equippedEquipment.GetStacks(x));
+            if (bandwidthEquipment != null)
+            {
+                BigDouble maxSpends = BigDoubleBridge.ToNew(
+                    bandwidthEquipment.GetUsageCost().MaximumCostTimes());
+                Check(maxSpends > 0,
+                    $"bandwidth max spends {bandwidthEquipment.GetName()} {maxSpends}");
+                int before = manager.equippedEquipment.GetStacks(bandwidthEquipment);
+                int originalSelection = GlobalVariables.GetMultiBuy().AsInt();
+                try
+                {
+                    SetSelection(1);
+                    manager.EquipItem(bandwidthEquipment);
+                    int after = manager.equippedEquipment.GetStacks(bandwidthEquipment);
+                    Check(after > before,
+                        $"bandwidth equip did not add stacks {after}/{before}");
+                    ModLogger.Info($"[MultiBuyTest] bandwidth-equip name={bandwidthEquipment.GetName()} maxSpends={maxSpends} stacks={before}->{after}");
+                }
+                finally
+                {
+                    SetSelection(originalSelection);
+                    int after = manager.equippedEquipment.GetStacks(bandwidthEquipment);
+                    if (after > before)
+                    {
+                        manager.equippedEquipment.Unstack(bandwidthEquipment, after - before);
+                        bandwidthEquipment.Equip(
+                            manager.equippedEquipment.GetStacks(bandwidthEquipment));
+                    }
+                }
+
+                BigDouble originalEquipped =
+                    EquipmentSO_Helpers.GetEquippedLevel(bandwidthEquipment);
+                try
+                {
+                    EquipmentSO_Helpers.EquipBig(
+                        bandwidthEquipment, BigDouble.Pow(10, 10));
+                    BigDouble sidecar =
+                        EquipmentSO_Helpers.GetEquippedLevel(bandwidthEquipment);
+                    BigDouble power = EquipmentSO_Helpers.GetPowerBig(bandwidthEquipment);
+                    Check(sidecar > int.MaxValue,
+                        $"equipment BE sidecar capped {sidecar}");
+                    Check(power > 0, $"equipment BE power invalid {power}");
+                    ModLogger.Info($"[MultiBuyTest] equipment-be equipped={sidecar} power={power}");
+                }
+                finally
+                {
+                    EquipmentSO_Helpers.EquipBig(bandwidthEquipment, originalEquipped);
+                }
+            }
         }
 
         private static string DescribeLeveledValue(LeveledValue value)
@@ -3932,25 +5545,32 @@ namespace OrbQoLMod.Tests
                 .Where(x => x != null && x.researchCost != null && x.researchCost.costs.Count > 0)
                 .OrderBy(x => x.GetName()))
             {
-                int level = research.GetPurchasedLevels();
-                ResourceCostList next = research.GetDevelopmentCostAtLevel(level + 1);
-                ResourceCostList actual50 = new ResourceCostList();
-                for (int i = 0; i < 50; i++)
-                {
-                    actual50 = actual50.Add(research.GetDevelopmentCostAtLevel(level + 1 + i));
-                }
-                ResourceCostList model50 = ResearchSO_Helpers.GetBatchDevelopmentCostBig(research, level, 50);
+                BigDouble level = ResearchSO_LevelHelpers.GetPurchasedLevels(research);
+                ResourceCostList next = ResearchSO_Helpers.GetBatchDevelopmentCostBig(
+                    research, level, BigDouble.One);
+                ResourceCostList model50 = ResearchSO_Helpers.GetBatchDevelopmentCostBig(
+                    research, level, 50);
+                bool hasExpected = TryExpectedResearchBatchCost(
+                    research, level, 50, out Dictionary<ResourceSO, BigDouble> expected50);
+                string actual50Text = hasExpected
+                    ? string.Join(",", expected50.Where(p => p.Key != null)
+                        .OrderBy(p => p.Key.GetName())
+                        .Select(p => $"{p.Key.GetName()}: {p.Value}"))
+                    : "unsupported";
+                string model50Text = model50.Print();
+                bool equal = hasExpected
+                    && ExpectedCostsClose(expected50, model50, 1e-9, out _);
 
                 string types = string.Join(",", research.researchTypes.Select(t => t?.GetName() ?? "null"));
                 string mods = string.Join(",", research.GetRequirementLevelMod().GetAllModifiers()
                     .Where(m => !ReferenceEquals(m, null) && !m.IsEmpty())
                     .Select(m => $"{m.type}:{m.GetRealAdjust()}"));
-                Debug.Log($"[ResearchAudit] name={research.GetName()} types={types} purchased={ResearchSO_LevelHelpers.GetPurchasedLevels(research)} base={ResearchSO_LevelHelpers.GetBaseLevel(research)} bonus={ResearchSO_LevelHelpers.GetBonusLevels(research)} level={level} cost={research.researchCostPerLevel.type}:{research.researchCostPerLevel.GetRealAdjust()} baseCost={research.researchCost.Print()} reqMods=[{mods}] next={next.Print()} actual50={actual50.Print()} model50={model50.Print()} equal={actual50.Print() == model50.Print()}");
+                ModLogger.Info($"[ResearchAudit] name={research.GetName()} types={types} purchased={ResearchSO_LevelHelpers.GetPurchasedLevels(research)} base={ResearchSO_LevelHelpers.GetBaseLevel(research)} bonus={ResearchSO_LevelHelpers.GetBonusLevels(research)} level={level} cost={research.researchCostPerLevel.type}:{research.researchCostPerLevel.GetRealAdjust()} baseCost={research.researchCost.Print()} reqMods=[{mods}] next={next.Print()} actual50={actual50Text} model50={model50Text} equal={equal}");
                 if (research.researchCostWedges != null)
                 {
                     foreach (ResourceCostWedge wedge in research.researchCostWedges)
                     {
-                        Debug.Log($"[ResearchAudit]   wedge mod={wedge.perLevelMod.type}:{wedge.perLevelMod.GetRealAdjust()} max={wedge.HasMax()} until={wedge.untilLevel} cost={wedge.costList.Print()}");
+                        ModLogger.Info($"[ResearchAudit]   wedge mod={wedge.perLevelMod.type}:{wedge.perLevelMod.GetRealAdjust()} max={wedge.HasMax()} until={wedge.untilLevel} cost={wedge.costList.Print()}");
                     }
                 }
 
@@ -3963,15 +5583,15 @@ namespace OrbQoLMod.Tests
                 {
                     if (prerequisite is ResearchRequirement researchRequirement)
                     {
-                        Debug.Log($"[ResearchAudit]   req=Research item={researchRequirement.item?.GetName()} type={researchRequirement.reqType} value={DescribeLeveledValue(researchRequirement.value)}");
+                        ModLogger.Info($"[ResearchAudit]   req=Research item={researchRequirement.item?.GetName()} type={researchRequirement.reqType} value={DescribeLeveledValue(researchRequirement.value)}");
                     }
                     else if (prerequisite is ResearchTypeRequirement typeRequirement)
                     {
-                        Debug.Log($"[ResearchAudit]   req=ResearchType item={typeRequirement.item?.GetName()} type={typeRequirement.reqType} value={DescribeLeveledValue(typeRequirement.value)}");
+                        ModLogger.Info($"[ResearchAudit]   req=ResearchType item={typeRequirement.item?.GetName()} type={typeRequirement.reqType} value={DescribeLeveledValue(typeRequirement.value)}");
                     }
                     else
                     {
-                        Debug.Log($"[ResearchAudit]   req={prerequisite.GetType().Name}");
+                        ModLogger.Info($"[ResearchAudit]   req={prerequisite.GetType().Name}");
                     }
                 }
             }
@@ -4009,18 +5629,18 @@ namespace OrbQoLMod.Tests
             SetSelection(1000);
             research.QueueDevelopment();
             BigDouble queued = ResearchSO_LevelHelpers.GetQueuedLevels(research);
-            Debug.Log($"[MultiBuyTest] queue-only name={research.GetName()} queued={queued} level={ResearchSO_LevelHelpers.GetLevel(research)}");
+            ModLogger.Info($"[MultiBuyTest] queue-only name={research.GetName()} queued={queued} level={ResearchSO_LevelHelpers.GetLevel(research)}");
             if (ResearchQueueComplete)
             {
                 long started = System.Diagnostics.Stopwatch.GetTimestamp();
                 research.IncrementResearchStage();
                 double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
-                Debug.Log($"[MultiBuyTest] queue-complete queued={queued} level={ResearchSO_LevelHelpers.GetLevel(research)} ms={ms:F3}");
+                ModLogger.Info($"[MultiBuyTest] queue-complete queued={queued} level={ResearchSO_LevelHelpers.GetLevel(research)} ms={ms:F3}");
             }
             else if (ResearchQueueCancel)
             {
                 research.CancelDevelopment();
-                Debug.Log($"[MultiBuyTest] queue-cancel queued={ResearchSO_LevelHelpers.GetQueuedLevels(research)} level={ResearchSO_LevelHelpers.GetLevel(research)}");
+                ModLogger.Info($"[MultiBuyTest] queue-cancel queued={ResearchSO_LevelHelpers.GetQueuedLevels(research)} level={ResearchSO_LevelHelpers.GetLevel(research)}");
             }
         }
 
@@ -4200,7 +5820,7 @@ namespace OrbQoLMod.Tests
                     NumberVariable target = upgrade.permanentEffects.numberVariableEffects[0].item;
                     BigDouble targetValue = BigDoubleBridge.ToNew(target.value);
                     Check(targetValue > int.MaxValue, "upgrade permanent effect BE");
-                    Debug.Log($"[MultiBuyTest] upgrade effect target={target.GetName()} value={targetValue}");
+                    ModLogger.Info($"[MultiBuyTest] upgrade effect target={target.GetName()} value={targetValue}");
                 }
 
                 UpgradeSO_LevelHelpers.SetLevel(upgrade, huge);
@@ -4210,7 +5830,7 @@ namespace OrbQoLMod.Tests
                 UpgradeSO_QueueHelpers.CompleteBatch(upgrade, 10);
                 Check(UpgradeSO_LevelHelpers.GetLevel(upgrade) == huge + 10, "upgrade completion sidecar");
                 Check(UpgradeSO_LevelHelpers.GetQueuedLevels(upgrade) == BigDouble.Zero, "upgrade completion queue sidecar");
-                Debug.Log($"[MultiBuyTest] upgrade-sidecar name={upgrade.GetName()} level={UpgradeSO_LevelHelpers.GetLevel(upgrade)} display={upgrade.GetDisplayType()}");
+                ModLogger.Info($"[MultiBuyTest] upgrade-sidecar name={upgrade.GetName()} level={UpgradeSO_LevelHelpers.GetLevel(upgrade)} display={upgrade.GetDisplayType()}");
             }
             catch (Exception exception)
             {
@@ -4322,7 +5942,7 @@ namespace OrbQoLMod.Tests
                 }
                 Check(ActionableListVariable_Helpers.GetTotal(list) == max,
                     "queue big load sidecar");
-                Debug.Log($"[MultiBuyTest] queue-big total={ActionableListVariable_Helpers.GetTotal(list)} queued={StructureSO_LevelHelpers.GetQueuedQuantity(structure)} room={ActionableListVariable_Helpers.GetRemainingRoom(list)}");
+                ModLogger.Info($"[MultiBuyTest] queue-big total={ActionableListVariable_Helpers.GetTotal(list)} queued={StructureSO_LevelHelpers.GetQueuedQuantity(structure)} room={ActionableListVariable_Helpers.GetRemainingRoom(list)}");
             }
             catch (Exception exception)
             {
@@ -4597,7 +6217,7 @@ namespace OrbQoLMod.Tests
             }
             Check(quantity > 0, $"queue structure {name} did nothing");
             Check(ms < 250.0, $"queue structure {name} slow={ms:F1}ms");
-            Debug.Log($"[MultiBuyTest] queue-structure {name} vanilla={vanillaQuantity} new={quantity} queued={structure.queuedQuantity} listCount={ActionManager.instance.actionableItems.Count} total={ActionableListVariable_Helpers.GetTotal(ActionManager.instance.actionableItems)} stacks={StackableListVariable_Helpers.GetStacksBig(ActionManager.instance.actionableItems, structure)} ms={ms:F3}");
+            ModLogger.Info($"[MultiBuyTest] queue-structure {name} vanilla={vanillaQuantity} new={quantity} queued={structure.queuedQuantity} listCount={ActionManager.instance.actionableItems.Count} total={ActionableListVariable_Helpers.GetTotal(ActionManager.instance.actionableItems)} stacks={StackableListVariable_Helpers.GetStacksBig(ActionManager.instance.actionableItems, structure)} ms={ms:F3}");
         }
 
         private static void PrepareUpgradeQueue(UpgradeSO upgrade, int queue, double buildTime, double speed, int bulk)
@@ -4637,7 +6257,7 @@ namespace OrbQoLMod.Tests
             }
             Check(level > 0, $"queue upgrade {name} did nothing");
             Check(ms < 250.0, $"queue upgrade {name} slow={ms:F1}ms");
-            Debug.Log($"[MultiBuyTest] queue-upgrade {name} vanilla={vanillaLevel} new={level} queued={upgrade.queuedLevels} listCount={ActionManager.instance.actionableItems.Count} total={ActionableListVariable_Helpers.GetTotal(ActionManager.instance.actionableItems)} stacks={StackableListVariable_Helpers.GetStacksBig(ActionManager.instance.actionableItems, upgrade)} ms={ms:F3}");
+            ModLogger.Info($"[MultiBuyTest] queue-upgrade {name} vanilla={vanillaLevel} new={level} queued={upgrade.queuedLevels} listCount={ActionManager.instance.actionableItems.Count} total={ActionableListVariable_Helpers.GetTotal(ActionManager.instance.actionableItems)} stacks={StackableListVariable_Helpers.GetStacksBig(ActionManager.instance.actionableItems, upgrade)} ms={ms:F3}");
         }
         private static void TestParallelQueue()
         {
@@ -4687,7 +6307,7 @@ namespace OrbQoLMod.Tests
                 {
                     Check(current[i] == vanilla[i], $"parallel queue {i} vanilla={vanilla[i]} new={current[i]}");
                 }
-                Debug.Log($"[MultiBuyTest] parallel-queue vanilla={vanilla[0]},{vanilla[1]} new={current[0]},{current[1]}");
+                ModLogger.Info($"[MultiBuyTest] parallel-queue vanilla={vanilla[0]},{vanilla[1]} new={current[0]},{current[1]}");
             }
             catch (Exception exception)
             {
@@ -4765,7 +6385,7 @@ namespace OrbQoLMod.Tests
                 Check(BigDoubleBridge.ToNew(structure.effectLevels.GetValue()) > int.MaxValue,
                     "structure rank effect value sidecar");
                 Check(structure.GetDisplayType().Contains("Lv"), "structure display sidecar");
-                Debug.Log($"[MultiBuyTest] structure-sidecar q={StructureSO_LevelHelpers.GetQuantity(structure)} qq={StructureSO_LevelHelpers.GetQueuedQuantity(structure)} total={structure.GetTotalLevel()} display={structure.GetDisplayType()}");
+                ModLogger.Info($"[MultiBuyTest] structure-sidecar q={StructureSO_LevelHelpers.GetQuantity(structure)} qq={StructureSO_LevelHelpers.GetQueuedQuantity(structure)} total={structure.GetTotalLevel()} display={structure.GetDisplayType()}");
             }
             catch (Exception exception)
             {
@@ -4822,7 +6442,7 @@ namespace OrbQoLMod.Tests
                 Check(echoHits > 0 && echoHits < 80, "single echo did not vary");
                 Check(powerHits > 0, "single power never fired");
                 Check(sawZeroEcho && sawPositiveEcho, "single echo did not use chance");
-                Debug.Log($"[MultiBuyTest] echo-single echoHits={echoHits}/80 powerHits={powerHits}/80");
+                ModLogger.Info($"[MultiBuyTest] echo-single echoHits={echoHits}/80 powerHits={powerHits}/80");
             }
             catch (Exception exception)
             {
@@ -4875,7 +6495,7 @@ namespace OrbQoLMod.Tests
                     structure.GetDisplayType();
                     double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started) * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                     Check(ms < 250.0, $"structure layer {name} slow={ms:F1}ms");
-                    Debug.Log($"[MultiBuyTest] structure-layer {name} q={StructureSO_LevelHelpers.GetQuantity(structure)} total={structure.GetTotalLevel()} ms={ms:F3}");
+                    ModLogger.Info($"[MultiBuyTest] structure-layer {name} q={StructureSO_LevelHelpers.GetQuantity(structure)} total={structure.GetTotalLevel()} ms={ms:F3}");
                 }
             }
             catch (Exception exception)
@@ -4947,7 +6567,7 @@ namespace OrbQoLMod.Tests
                     $"echo average mismatch vanilla={averageEcho:F1} estimate={estimatedEcho:F1}");
                 Check(estimatedPower >= averagePower * 0.9 - 2 && estimatedPower <= averagePower * 1.1 + 2,
                     $"power average mismatch vanilla={averagePower:F1} estimate={estimatedPower:F1}");
-                Debug.Log($"[MultiBuyTest] echo-power items={items} echoVanilla={averageEcho:F1} echoEstimate={estimatedEcho:F1} powerVanilla={averagePower:F1} powerEstimate={estimatedPower:F1}");
+                ModLogger.Info($"[MultiBuyTest] echo-power items={items} echoVanilla={averageEcho:F1} echoEstimate={estimatedEcho:F1} powerVanilla={averagePower:F1} powerEstimate={estimatedPower:F1}");
             }
             catch (Exception exception)
             {
@@ -4998,7 +6618,10 @@ namespace OrbQoLMod.Tests
         {
             UIGlyphList list = Resources.FindObjectsOfTypeAll<UIGlyphList>()
                 .FirstOrDefault(x => x != null && x.selectedGlyphs != null);
-            GlyphSO glyph = Resources.FindObjectsOfTypeAll<GlyphSO>().FirstOrDefault(x => x != null);
+            GlyphSO glyph = Resources.FindObjectsOfTypeAll<GlyphSO>()
+                .FirstOrDefault(x => x != null
+                    && GlyphSO_LevelHelpers.GetMaxUsages(x) > int.MaxValue)
+                ?? Resources.FindObjectsOfTypeAll<GlyphSO>().FirstOrDefault(x => x != null);
             if (list == null || glyph == null)
             {
                 Skip("glyph target missing");
@@ -5025,10 +6648,225 @@ namespace OrbQoLMod.Tests
                 item.stackEntryMode = StackEntryMode.Add;
                 string rendered = (string)renderQuantity.Invoke(
                     item, new object[] { 20402998 });
-                Check(rendered == UIGlyphListItem_Helpers.FormatQuantity(
-                        20402998, glyph.GetMaxUsages()),
+                BigDouble expectedRemaining = BigDouble.Max(
+                    GlyphSO_LevelHelpers.GetMaxUsages(glyph)
+                    - GlyphStack_Helpers.GetStacks(item.selectionCompare, glyph),
+                    BigDouble.Zero);
+                string expectedRender = Utils.FractionStr(
+                    Utils.BeautifyNumber(BigDoubleBridge.ToOld(expectedRemaining)),
+                    Utils.BeautifyNumber(BigDoubleBridge.ToOld(
+                        GlyphSO_LevelHelpers.GetMaxUsages(glyph))));
+                Check(rendered == expectedRender,
                     $"glyph list rendering bypassed formatting rendered={rendered}");
             }
+
+            BigDouble maxUsages = GlyphSO_LevelHelpers.GetMaxUsages(glyph);
+            BigDouble freeUsages = GlyphSO_LevelHelpers.GetFreeUsages(glyph);
+            BigDouble freeLoadout = GlyphSO_LevelHelpers.GetFreeLoadoutUsages(glyph);
+            ModLogger.Info($"[MultiBuyTest] glyph-usage name={glyph.GetName()} max={maxUsages} free={freeUsages} freeLoadout={freeLoadout} level={GlyphSO_LevelHelpers.GetTotalLevel(glyph)}");
+            if (maxUsages > int.MaxValue)
+            {
+                string detailText = string.Join(" ", glyph.GetLevelDetailNodes()
+                    .SelectMany(FlattenTooltip)
+                    .Select(x => x.text)
+                    .Where(x => !string.IsNullOrEmpty(x)));
+                Check(detailText.Contains(
+                        Utils.BeautifyNumber(BigDoubleBridge.ToOld(maxUsages))),
+                    $"glyph max usage display missing big value: {detailText}");
+                Check(!detailText.Contains("2147483647"),
+                    $"glyph max usage display int capped: {detailText}");
+            }
+        }
+
+        private static void TestGlyphUiAdd()
+        {
+            foreach (UIGlyphList candidate in Resources.FindObjectsOfTypeAll<UIGlyphList>())
+            {
+                if (candidate == null || candidate.selectedGlyphs == null)
+                {
+                    continue;
+                }
+                GlyphSO probe = Resources.FindObjectsOfTypeAll<GlyphSO>()
+                    .FirstOrDefault(x => x != null
+                        && GlyphSO_LevelHelpers.GetMaxUsages(x) > int.MaxValue);
+                if (probe == null)
+                {
+                    break;
+                }
+                ModLogger.Info($"[MultiBuyTest] glyph-list events={candidate.onGlyphClick != null}/{candidate.onGuidClick != null} mode={candidate.stackEntryMode} max={GlyphSO_LevelHelpers.GetMaxUsages(probe)} stacks={GlyphStack_Helpers.GetStacks(candidate.selectedGlyphs, probe)} name={probe.GetName()}");
+                if (candidate.onGlyphClick == null && candidate.onGuidClick == null)
+                {
+                    int originalSelection2 = GlobalVariables.GetMultiBuy().AsInt();
+                    StackEntryMode originalMode2 = candidate.stackEntryMode;
+                    try
+                    {
+                        SetSelection(MultiBuy_Helpers.MaxOption);
+                        candidate.stackEntryMode = StackEntryMode.Add;
+                        BigDouble before2 = GlyphStack_Helpers.GetStacks(candidate.selectedGlyphs, probe);
+                        candidate.SelectGlyph(probe);
+                        BigDouble after2 = GlyphStack_Helpers.GetStacks(candidate.selectedGlyphs, probe);
+                        ModLogger.Info($"[MultiBuyTest] glyph-list add {before2}->{after2}");
+                    }
+                    finally
+                    {
+                        candidate.stackEntryMode = StackEntryMode.Remove;
+                        candidate.SelectGlyph(probe);
+                        candidate.stackEntryMode = originalMode2;
+                        SetSelection(originalSelection2);
+                    }
+                }
+            }
+        }
+        private static void TestGlyphStackRoundtrip()
+        {
+            List<GlyphListVariable> savedGlyphLists = SaveStateManager.instance?.saveInfo?.savedData?
+                .Select(x => IdScriptableObject.GetInstance(x.guidContainer))
+                .OfType<GlyphListVariable>()
+                .ToList() ?? new List<GlyphListVariable>();
+            ModLogger.Info($"[MultiBuyTest] glyph-saved-lists count={savedGlyphLists.Count}");
+            GlyphListVariable list = savedGlyphLists.FirstOrDefault(x => x != null)
+                ?? Resources.FindObjectsOfTypeAll<UIGlyphList>()
+                    .Select(x => x?.selectedGlyphs)
+                    .FirstOrDefault(x => x != null)
+                ?? Resources.FindObjectsOfTypeAll<GlyphListVariable>()
+                    .FirstOrDefault(x => x != null);
+            List<GlyphSO> glyphs = Resources.FindObjectsOfTypeAll<GlyphSO>()
+                .Where(x => x != null)
+                .Take(2)
+                .ToList();
+            if (list == null || glyphs.Count < 2)
+            {
+                Skip("glyph stack roundtrip target missing");
+                return;
+            }
+
+            BigDouble amount = BigDouble.Pow(10, 10);
+            try
+            {
+                list.Empty();
+                list.itemStack = new StackedIdRecord<GlyphSO>();
+                GlyphStack_Helpers.StackBig(list, glyphs[0], amount);
+                GlyphStack_Helpers.StackBig(list, glyphs[1], amount);
+                Check(GlyphStack_Helpers.GetStacks(list, glyphs[0]) == amount,
+                    "glyph stack sidecar did not accept big value");
+                Check(GlyphStack_Helpers.GetTotal(list.itemStack) == amount * 2,
+                    "glyph stack total lost big value");
+                Check(list.itemStack.GetTotalStacks() == int.MaxValue,
+                    "glyph stack total did not saturate on overflow");
+
+                StackedIdRecord<GlyphSO> jsonRecord = new();
+                jsonRecord.CreateRecord(glyphs[0], 0);
+                StackedIdEntry<GlyphSO> jsonEntry =
+                    jsonRecord.GetEntry(glyphs[0]) as StackedIdEntry<GlyphSO>;
+                StackSidecar_Helpers.SetEntryQuantity(jsonEntry, amount);
+                JObject recordJson = JObject.FromObject(jsonRecord);
+                Check(recordJson["list"]?[0]?["q"]?.Type == JTokenType.String,
+                    $"glyph json q not string: {recordJson}");
+                StackedIdRecord<GlyphSO> recordCopy =
+                    recordJson.ToObject<StackedIdRecord<GlyphSO>>();
+                BigDouble copyTotal = GlyphStack_Helpers.GetTotal(recordCopy);
+                Check(copyTotal == amount,
+                    $"glyph json roundtrip lost quantity {copyTotal} != {amount}");
+                ModLogger.Info($"[MultiBuyTest] glyph-json-roundtrip total={copyTotal}");
+
+                Spell spell = LoadoutManager.instance?.GetActiveLoadout()?.spells?
+                    .FirstOrDefault(x => x != null && !x.IsEmpty())
+                    ?? Resources.FindObjectsOfTypeAll<SpellListVariable>()
+                        .Where(x => x != null)
+                        .SelectMany(x => x)
+                        .FirstOrDefault(x => x != null && !x.IsEmpty());
+                if (spell != null)
+                {
+                    StackedIdEntry<GlyphSO> spellEntry =
+                        spell.augmentGlyphRefs.GetEntry(glyphs[0]) as StackedIdEntry<GlyphSO>;
+                    BigDouble oldQuantity = StackSidecar_Helpers.GetEntryQuantity(spellEntry);
+                    try
+                    {
+                        if (spellEntry == null)
+                        {
+                            spell.augmentGlyphRefs.CreateRecord(glyphs[0], 0);
+                            spellEntry = spell.augmentGlyphRefs.GetEntry(glyphs[0])
+                                as StackedIdEntry<GlyphSO>;
+                        }
+                        StackSidecar_Helpers.SetEntryQuantity(spellEntry, amount);
+                        JObject spellJson = JObject.FromObject(spell);
+                        JToken spellQ = spellJson["augmentGlyphRefs"]?["list"]?
+                            .FirstOrDefault(x => x["q"] != null)?["q"];
+                        Check(spellQ?.Type == JTokenType.String,
+                            $"spell glyph q not string: {spellJson["augmentGlyphRefs"]}");
+                        Spell spellCopy = spellJson.ToObject<Spell>();
+                        BigDouble spellQuantity = StackSidecar_Helpers.GetItemQuantity(
+                            spellCopy.augmentGlyphRefs, glyphs[0]);
+                        Check(spellQuantity == amount,
+                            $"spell glyph roundtrip lost quantity {spellQuantity}");
+                        ModLogger.Info(
+                            $"[MultiBuyTest] glyph-spell-roundtrip total={spellQuantity}");
+                    }
+                    finally
+                    {
+                        StackSidecar_Helpers.SetEntryQuantity(spellEntry, oldQuantity);
+                    }
+                }
+
+                ConsumableCount countProbe = new();
+                ConsumableCount_Helpers.SetQuantityRaw(countProbe, amount);
+                JObject countJson = JObject.FromObject(countProbe);
+                Check(countJson["qa"]?.Type == JTokenType.String,
+                    $"consumable count qa not string: {countJson}");
+                ConsumableCount countCopy = countJson.ToObject<ConsumableCount>();
+                Check(ConsumableCount_Helpers.GetQuantity(countCopy) == amount,
+                    $"consumable count roundtrip lost quantity {ConsumableCount_Helpers.GetQuantity(countCopy)}");
+                ModLogger.Info($"[MultiBuyTest] consumable-count-roundtrip quantity={ConsumableCount_Helpers.GetQuantity(countCopy)}");
+
+                JsonSaveData saved = list.CollectSaveData();
+                JArray savedList = saved?.obj?["stack"]?["list"] as JArray;
+                Check(savedList != null && savedList.Count == 2,
+                    "glyph stack roundtrip did not serialize entries");
+                ModLogger.Info("[MultiBuyTest] glyph-stack-sidecar ok");
+
+                list.Empty();
+                list.itemStack = new StackedIdRecord<GlyphSO>();
+                GlyphStack_Helpers.StackBig(list, glyphs[0], amount);
+                ModLogger.Info("[MultiBuyTest] glyph-stack-save prepared q=10000000000");
+            }
+            catch (Exception exception)
+            {
+                Fail("glyph stack roundtrip threw " + exception);
+            }
+        }
+
+        private static void TestSpellLevelDisplay()
+        {
+            PlayerLoadout loadout = LoadoutManager.instance?.GetActiveLoadout();
+            Spell spell = loadout?.spells?.FirstOrDefault(x => x != null && !x.IsEmpty());
+            spell ??= Resources.FindObjectsOfTypeAll<SpellListVariable>()
+                .Where(x => x != null)
+                .SelectMany(x => x)
+                .FirstOrDefault(x => x != null && !x.IsEmpty());
+            if (spell == null)
+            {
+                Skip("spell level target missing");
+                return;
+            }
+
+            BigDouble output = IntVariable_Helpers.GetValue(Player.GetSpellOutputLevel());
+            string text = spell.GetLevelString();
+            if (output > int.MaxValue)
+            {
+                Check(text == Utils.BeautifyNumber(BigDoubleBridge.ToOld(output)),
+                    $"spell level display capped: {text} expected {output}");
+                Check(!text.Contains("2147483647"),
+                    $"spell level display int cap: {text}");
+            }
+
+            BigDouble scalingLevel = BigDoubleBridge.ToNew(spell.GetScalingInfo().GetLevel());
+            if (output > int.MaxValue)
+            {
+                Check(scalingLevel > int.MaxValue,
+                    $"spell scaling level capped: {scalingLevel}");
+            }
+
+            ModLogger.Info($"[MultiBuyTest] spell-level output={output} scaling={scalingLevel} text={text}");
         }
 
         private static void TestHarvest()
@@ -5123,7 +6961,9 @@ namespace OrbQoLMod.Tests
                 instances.AddInstance(source, 1000);
                 current = instances.ToList().FirstOrDefault(x => x != null && !x.IsEmpty());
             });
+
         }
+
         private static void TestEmptyPlotSerialization()
         {
             PlotNodeSO empty = Resources.FindObjectsOfTypeAll<PlotNodeSO>()
@@ -5167,7 +7007,7 @@ namespace OrbQoLMod.Tests
                 Check(BigDoubleBridge.ToNew(empty.sizeLevel) == BigDouble.Zero, "empty plot loaded size level");
 
                 empty.LoadSaveData(originalSave.obj);
-                Debug.Log($"[MultiBuyTest] empty-plot sizes={empty.sizeMods.Count} saveLen={save.obj.ToString().Length}");
+                ModLogger.Info($"[MultiBuyTest] empty-plot sizes={empty.sizeMods.Count} saveLen={save.obj.ToString().Length}");
             }
             catch (Exception exception)
             {
@@ -5178,6 +7018,538 @@ namespace OrbQoLMod.Tests
                 empty.sizeLevel = originalSizeLevel;
                 empty.sizeMods = originalSizeMods;
                 empty.ApplySizeLevel();
+            }
+        }
+
+        private sealed class ConsumableCountSnapshot
+        {
+            public ConsumableCount Count;
+            public ScalingInfo Scaling;
+            public BigDouble Quantity;
+            public BigDouble Free;
+        }
+
+        private sealed class ConsumableSnapshot
+        {
+            public ConsumableSO Consumable;
+            public BigDouble Quantity;
+            public BigDouble MaxCreatedLevel;
+            public BigDouble Queued;
+            public BigDouble PrepTime;
+            public BigDouble Cooldown;
+            public BigDouble CooldownTime;
+            public ConsumableUsage NextUsage;
+            public bool Visible;
+            public int GainedSince;
+            public List<ConsumableCount> CountReferences;
+            public List<ConsumableCountSnapshot> Counts;
+            public List<ConsumableUsage> UsageReferences;
+        }
+
+        private static List<ConsumableSnapshot> CaptureConsumableSnapshots()
+        {
+            List<ConsumableSnapshot> snapshots = new();
+            foreach (ConsumableSO consumable in Resources.FindObjectsOfTypeAll<ConsumableSO>())
+            {
+                if (consumable == null || snapshots.Any(snapshot => snapshot.Consumable == consumable))
+                {
+                    continue;
+                }
+
+                List<ConsumableCountSnapshot> counts = new();
+                foreach (ConsumableCount count in consumable.consumableCounts ?? new List<ConsumableCount>())
+                {
+                    if (count == null)
+                    {
+                        continue;
+                    }
+                    counts.Add(new ConsumableCountSnapshot
+                    {
+                        Count = count,
+                        Scaling = count.si?.Clone(),
+                        Quantity = ConsumableCount_Helpers.GetQuantity(count),
+                        Free = ConsumableCount_Helpers.GetFree(count)
+                    });
+                }
+                snapshots.Add(new ConsumableSnapshot
+                {
+                    Consumable = consumable,
+                    Quantity = ConsumableSO_Helpers.GetQuantity(consumable),
+                    MaxCreatedLevel = ConsumableSO_Helpers.GetMaxCreatedLevel(consumable),
+                    Queued = ConsumableSO_Helpers.GetQueued(consumable),
+                    PrepTime = BigDoubleBridge.ToNew(consumable.currentPrepTime),
+                    Cooldown = BigDoubleBridge.ToNew(consumable.currentCooldown),
+                    CooldownTime = BigDoubleBridge.ToNew(consumable.currentCooldownTime),
+                    NextUsage = consumable.nextUsage,
+                    Visible = consumable.visible,
+                    GainedSince = consumable.gainedSince,
+                    CountReferences = new List<ConsumableCount>(consumable.consumableCounts ?? new List<ConsumableCount>()),
+                    Counts = counts,
+                    UsageReferences = new List<ConsumableUsage>(consumable.consumableUsages ?? new List<ConsumableUsage>())
+                });
+            }
+            return snapshots;
+        }
+
+        private static void RestoreConsumableSnapshots(List<ConsumableSnapshot> snapshots)
+        {
+            if (snapshots == null)
+            {
+                return;
+            }
+
+            foreach (ConsumableSnapshot snapshot in snapshots)
+            {
+                ConsumableSO consumable = snapshot.Consumable;
+                if (consumable == null)
+                {
+                    continue;
+                }
+
+                consumable.consumableCounts.Clear();
+                consumable.consumableCounts.AddRange(snapshot.CountReferences);
+                foreach (ConsumableCountSnapshot countSnapshot in snapshot.Counts)
+                {
+                    ConsumableCount count = countSnapshot.Count;
+                    if (count == null)
+                    {
+                        continue;
+                    }
+                    count.si = countSnapshot.Scaling;
+                    ConsumableCount_Helpers.SetQuantityRaw(count, countSnapshot.Quantity);
+                    ConsumableCount_Helpers.SetFreeRaw(count, countSnapshot.Free);
+                }
+                ConsumableSO_Helpers.SetMaxCreatedLevelRaw(consumable, snapshot.MaxCreatedLevel);
+                ConsumableSO_Helpers.SetQuantityRaw(consumable, snapshot.Quantity);
+                ConsumableSO_Helpers.SetQueuedRaw(consumable, snapshot.Queued);
+                consumable.currentPrepTime = BigDoubleBridge.ToOld(snapshot.PrepTime);
+                consumable.currentCooldown = BigDoubleBridge.ToOld(snapshot.Cooldown);
+                consumable.currentCooldownTime = BigDoubleBridge.ToOld(snapshot.CooldownTime);
+                consumable.nextUsage = snapshot.NextUsage;
+                if (consumable.consumableUsages != null && snapshot.UsageReferences != null)
+                {
+                    consumable.consumableUsages.Clear();
+                    consumable.consumableUsages.AddRange(snapshot.UsageReferences);
+                }
+                consumable.visible = snapshot.Visible;
+                consumable.gainedSince = snapshot.GainedSince;
+            }
+        }
+
+        private static void ResetDebounceFrame(object debounce)
+        {
+            if (debounce == null)
+            {
+                return;
+            }
+            debounce.GetType()
+                .GetField("count", BindingFlags.Instance | BindingFlags.NonPublic)
+                ?.SetValue(debounce, 0);
+        }
+
+        private static void TestTreasureSamples()
+        {
+            TreasurePoolSO pool = Resources.FindObjectsOfTypeAll<TreasurePoolSO>()
+                .FirstOrDefault(x => x != null);
+            if (pool == null)
+            {
+                Skip("treasure pool missing");
+                return;
+            }
+
+            List<ConsumableSnapshot> snapshots = CaptureConsumableSnapshots();
+            BigDouble originalPartial = BigDoubleBridge.ToNew(pool.partialTreasureReward);
+            int originalFound = pool.treasuresFound;
+            IntVariable carryVariable = GlobalVariables.GetGlobalConsumableType()?.maximumCarryLoad;
+            BigDouble originalCarry = carryVariable != null
+                ? IntVariable_Helpers.GetValue(carryVariable)
+                : BigDouble.Zero;
+            try
+            {
+                if (carryVariable != null)
+                {
+                    BigDouble maxOwned = snapshots
+                        .Aggregate(BigDouble.Zero, (max, snapshot) => BigDouble.Max(max, snapshot.Quantity));
+                    IntVariable_Helpers.SetValue(
+                        carryVariable,
+                        BigDouble.Max(BigDouble.Pow(10, 30), maxOwned * 2));
+                }
+                object partialDebounce = typeof(TreasurePoolSO)
+                    .GetField("PartialDebouncer", BindingFlags.Static | BindingFlags.NonPublic)
+                    ?.GetValue(null);
+                ResetDebounceFrame(partialDebounce);
+                BigDouble beforeTotal = snapshots
+                    .Aggregate(BigDouble.Zero, (sum, snapshot) => sum + snapshot.Quantity);
+                long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                List<TreasurePoolSO.TreasurePoolResult> results = pool.EarnPartialTreasure(
+                    ScalingInfo.Basic(1, 100), BigDouble.Pow(10, 15));
+                double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started)
+                    * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                Check(results != null && results.Count <= 32,
+                    $"treasure sample count {results?.Count}");
+                BigDouble afterTotal = Resources.FindObjectsOfTypeAll<ConsumableSO>()
+                    .Where(x => x != null)
+                    .Distinct()
+                    .Aggregate(BigDouble.Zero, (sum, consumable) => sum + ConsumableSO_Helpers.GetQuantity(consumable));
+                BigDouble gained = afterTotal - beforeTotal;
+                Check(gained >= BigDouble.Pow(10, 14),
+                    $"treasure sample gain clamped gained={gained}");
+                Check(ms < 250.0, $"treasure sample slow={ms:F1}ms");
+                ModLogger.Info($"[MultiBuyTest] treasure-samples count={results?.Count} gained={gained} ms={ms:F3}");
+            }
+            catch (Exception exception)
+            {
+                Fail("treasure samples threw " + exception);
+            }
+            finally
+            {
+                pool.partialTreasureReward = BigDoubleBridge.ToOld(originalPartial);
+                pool.treasuresFound = originalFound;
+                if (carryVariable != null)
+                {
+                    IntVariable_Helpers.SetValue(carryVariable, originalCarry);
+                }
+                RestoreConsumableSnapshots(snapshots);
+            }
+        }
+
+        private static bool HasTreasureEffect(IEnumerable<InstantEffectBlock> blocks)
+        {
+            if (blocks == null)
+            {
+                return false;
+            }
+            foreach (InstantEffectBlock block in blocks)
+            {
+                if (block?.effectScripts == null)
+                {
+                    continue;
+                }
+                foreach (IInstantEffectScript script in block.effectScripts)
+                {
+                    if (script is TreasurePoolSO.TreasurePoolInstantEffect)
+                    {
+                        return true;
+                    }
+                    if (script is ChanceEffectScript chance
+                        && HasTreasureEffect(chance.effectBlocks))
+                    {
+                        return true;
+                    }
+                }
+            }
+            return false;
+        }
+
+        private static void SetupConsumableQuantity(ConsumableSO consumable, BigDouble quantity)
+        {
+            consumable.consumableCounts.Clear();
+            ConsumableCount count = consumable.Create(ScalingInfo.Basic(1, 100));
+            consumable.consumableCounts.Add(count);
+            ConsumableCount_Helpers.SetQuantityRaw(count, quantity);
+            ConsumableCount_Helpers.SetFreeRaw(count, BigDouble.Zero);
+            ConsumableSO_Helpers.SetQuantityRaw(consumable, quantity);
+            ConsumableSO_Helpers.SetQueuedRaw(consumable, BigDouble.Zero);
+            consumable.currentPrepTime = BigDouble.Zero;
+            consumable.currentCooldown = BigDouble.Zero;
+            consumable.currentCooldownTime = BigDouble.Zero;
+        }
+
+        private static void TestConsumableBigOperations()
+        {
+            List<ResourceSnapshot> resources = CaptureResources();
+            List<ConsumableSnapshot> snapshots = CaptureConsumableSnapshots();
+            IntVariable carryVariable = GlobalVariables.GetGlobalConsumableType()?.maximumCarryLoad;
+            BigDouble originalCarry = carryVariable != null
+                ? IntVariable_Helpers.GetValue(carryVariable)
+                : BigDouble.Zero;
+            IntVariable multiBuy = GlobalVariables.GetMultiBuy();
+            int originalSelection = multiBuy != null ? multiBuy.AsInt() : 1;
+            Inventory inventory = Resources.FindObjectsOfTypeAll<Inventory>().FirstOrDefault();
+            FieldInfo queueField = typeof(Inventory)
+                .GetField("queuedConsumables", BindingFlags.Instance | BindingFlags.NonPublic);
+            List<ConsumableSO> originalQueue = queueField?.GetValue(inventory) as List<ConsumableSO>;
+            List<ConsumableSO> queueCopy = originalQueue != null
+                ? new List<ConsumableSO>(originalQueue)
+                : null;
+            try
+            {
+                if (carryVariable != null)
+                {
+                    IntVariable_Helpers.SetValue(carryVariable, BigDouble.Pow(10, 30));
+                }
+                SetResources(BigDouble.Pow(10, 30), false);
+                ConsumableSO target = Resources.FindObjectsOfTypeAll<ConsumableSO>()
+                    .FirstOrDefault(x => x != null
+                        && x.consumableCounts != null
+                        && x.consumeCost != null
+                        && x.usageCost != null);
+                if (target == null)
+                {
+                    Skip("consumable big operations target missing");
+                    return;
+                }
+
+                BigDouble quantity = BigDouble.Pow(10, 12) + 123;
+                SetupConsumableQuantity(target, quantity);
+                if (multiBuy != null)
+                {
+                    IntVariable_Helpers.SetValue(multiBuy, MultiBuy_Helpers.MaxOption);
+                }
+                target.Discard(MultiBuy_Helpers.MaxOption);
+                Check(ConsumableSO_Helpers.GetQuantity(target) == 0,
+                    $"discard max left quantity={ConsumableSO_Helpers.GetQuantity(target)}");
+                Check(target.consumableCounts.Count == 0,
+                    $"discard max left counts={target.consumableCounts.Count}");
+
+                SetupConsumableQuantity(target, quantity);
+                if (inventory != null)
+                {
+                    inventory.DiscardItemRef(target);
+                    Check(ConsumableSO_Helpers.GetQuantity(target) == quantity - BigDouble.One,
+                        $"discard item ref quantity={ConsumableSO_Helpers.GetQuantity(target)} expected={quantity - BigDouble.One}");
+                }
+
+                SetupConsumableQuantity(target, quantity);
+                if (multiBuy != null)
+                {
+                    IntVariable_Helpers.SetValue(multiBuy, 25);
+                }
+                BigDouble expected25 = MultiBuy_Helpers.Resolve(quantity);
+                target.Discard(25);
+                Check(ConsumableSO_Helpers.GetQuantity(target) == quantity - expected25,
+                    $"discard 25% quantity={ConsumableSO_Helpers.GetQuantity(target)} expected={quantity - expected25}");
+
+                ConsumableSO queueTarget = null;
+                foreach (ConsumableSO candidate in Resources.FindObjectsOfTypeAll<ConsumableSO>()
+                    .Where(x => x != null && x.consumableCounts != null)
+                    .OrderBy(x => x.GetName()))
+                {
+                    SetupConsumableQuantity(candidate, quantity);
+                    candidate.currentCooldown = BigDouble.Zero;
+                    candidate.currentCooldownTime = BigDouble.Zero;
+                    if (ConsumableSO_Helpers.GetMaxFireQuantityBig(candidate)
+                        > BigDouble.Pow(10, 11))
+                    {
+                        queueTarget = candidate;
+                        break;
+                    }
+                }
+                if (inventory != null && queueTarget != null)
+                {
+                    if (originalQueue != null)
+                    {
+                        originalQueue.Clear();
+                    }
+                    SetupConsumableQuantity(queueTarget, quantity);
+                    if (multiBuy != null)
+                    {
+                        IntVariable_Helpers.SetValue(multiBuy, MultiBuy_Helpers.MaxOption);
+                    }
+                    queueTarget.SelectAndFire();
+                    BigDouble queued = ConsumableSO_Helpers.GetQueued(queueTarget);
+                    Check(queued > int.MaxValue,
+                        $"queue not BigDouble queued={queued}");
+                    Check(ConsumableSO_Helpers.GetRemainingQuantityBig(queueTarget) == 0,
+                        $"queue remaining={ConsumableSO_Helpers.GetRemainingQuantityBig(queueTarget)}");
+                    queueTarget.CancelUsage();
+                    BigDouble canceled = ConsumableSO_Helpers.GetQueued(queueTarget);
+                    Check(canceled == queued - BigDouble.One,
+                        $"cancel queue mismatch queued={canceled} before={queued}");
+                    Check(canceled > int.MaxValue,
+                        $"cancel queue clamped queued={canceled}");
+                    queueTarget.CompletePreparation();
+                    Check(ConsumableSO_Helpers.GetQueued(queueTarget) == canceled - BigDouble.One,
+                        $"complete preparation queue={ConsumableSO_Helpers.GetQueued(queueTarget)} expected={canceled - BigDouble.One}");
+                    ModLogger.Info(
+                        $"[MultiBuyTest] consumable-big-ops queued={queued} canceled={canceled}");
+                }
+                else
+                {
+                    ModLogger.Info("[MultiBuyTest] consumable-big-ops queue skipped");
+                }
+            }
+            catch (Exception exception)
+            {
+                Fail("consumable big operations threw " + exception);
+            }
+            finally
+            {
+                if (queueField != null && inventory != null && queueCopy != null)
+                {
+                    List<ConsumableSO> queue = queueField.GetValue(inventory) as List<ConsumableSO>;
+                    if (queue != null)
+                    {
+                        queue.Clear();
+                        queue.AddRange(queueCopy);
+                    }
+                }
+                if (multiBuy != null)
+                {
+                    IntVariable_Helpers.SetValue(multiBuy, originalSelection);
+                }
+                if (carryVariable != null)
+                {
+                    IntVariable_Helpers.SetValue(carryVariable, originalCarry);
+                }
+                RestoreConsumableSnapshots(snapshots);
+                RestoreResources(resources);
+            }
+        }
+
+        private static void TestWorkshopTreasureProc()
+        {
+            StructureSO structure = Resources.FindObjectsOfTypeAll<StructureSO>()
+                .FirstOrDefault(x => x != null
+                    && x.structureType != null
+                    && HasTreasureEffect(x.structureType.developEffects));
+            if (structure == null)
+            {
+                Skip("workshop treasure structure missing");
+                return;
+            }
+
+            List<ResourceSnapshot> resources = CaptureResources();
+            List<ConsumableSnapshot> snapshots = CaptureConsumableSnapshots();
+            List<(TreasurePoolSO Pool, BigDouble Partial, int Found)> pools =
+                Resources.FindObjectsOfTypeAll<TreasurePoolSO>()
+                    .Where(x => x != null)
+                    .Select(x => (x, BigDoubleBridge.ToNew(x.partialTreasureReward), x.treasuresFound))
+                    .ToList();
+            IntVariable carryVariable = GlobalVariables.GetGlobalConsumableType()?.maximumCarryLoad;
+            BigDouble originalCarry = carryVariable != null
+                ? IntVariable_Helpers.GetValue(carryVariable)
+                : BigDouble.Zero;
+            try
+            {
+                if (carryVariable != null)
+                {
+                    BigDouble maxOwned = snapshots
+                        .Aggregate(BigDouble.Zero, (max, snapshot) => BigDouble.Max(max, snapshot.Quantity));
+                    IntVariable_Helpers.SetValue(
+                        carryVariable,
+                        BigDouble.Max(BigDouble.Pow(10, 30), maxOwned * 2));
+                }
+                object partialDebounce = typeof(TreasurePoolSO)
+                    .GetField("PartialDebouncer", BindingFlags.Static | BindingFlags.NonPublic)
+                    ?.GetValue(null);
+                ResetDebounceFrame(partialDebounce);
+                BigDouble before = snapshots
+                    .Aggregate(BigDouble.Zero, (sum, snapshot) => sum + snapshot.Quantity);
+                BigDouble amount = BigDouble.Pow(10, 24);
+                InstantEffectBlock.Execute(
+                    structure.structureType.developEffects,
+                    EffectExecutionInfo.CreateInstant(structure.GetLvScalingInfo())
+                        .SetOwner(structure.structureType)
+                        .SetRatio(BigDoubleBridge.ToOld(amount)));
+                BigDouble after = Resources.FindObjectsOfTypeAll<ConsumableSO>()
+                    .Where(x => x != null)
+                    .Distinct()
+                    .Aggregate(BigDouble.Zero, (sum, consumable) => sum + ConsumableSO_Helpers.GetQuantity(consumable));
+                BigDouble gained = after - before;
+                if (gained > 0)
+                {
+                    Check(gained > BigDouble.Pow(10, 14),
+                        $"workshop treasure proc clamped gained={gained}");
+                }
+                ModLogger.Info(
+                    $"[MultiBuyTest] workshop-treasure-proc structure={structure.GetName()} gained={gained}");
+            }
+            catch (Exception exception)
+            {
+                Fail("workshop treasure proc threw " + exception);
+            }
+            finally
+            {
+                foreach (var poolState in pools)
+                {
+                    poolState.Pool.partialTreasureReward = BigDoubleBridge.ToOld(poolState.Partial);
+                    poolState.Pool.treasuresFound = poolState.Found;
+                }
+                if (carryVariable != null)
+                {
+                    IntVariable_Helpers.SetValue(carryVariable, originalCarry);
+                }
+                RestoreConsumableSnapshots(snapshots);
+                RestoreResources(resources);
+            }
+        }
+
+        private static void TestConsumableBigGain()
+        {
+            ConsumableSO consumable = Resources.FindObjectsOfTypeAll<ConsumableSO>()
+                .FirstOrDefault(x => x != null && x.consumableCounts != null);
+            if (consumable == null)
+            {
+                Skip("consumable big gain target missing");
+                return;
+            }
+
+            List<ConsumableSnapshot> snapshots = CaptureConsumableSnapshots();
+            IntVariable carryVariable = GlobalVariables.GetGlobalConsumableType()?.maximumCarryLoad;
+            BigDouble originalCarry = carryVariable != null
+                ? IntVariable_Helpers.GetValue(carryVariable)
+                : BigDouble.Zero;
+            try
+            {
+                if (carryVariable != null)
+                {
+                    BigDouble maxOwned = snapshots
+                        .Aggregate(BigDouble.Zero, (max, snapshot) => BigDouble.Max(max, snapshot.Quantity));
+                    IntVariable_Helpers.SetValue(
+                        carryVariable,
+                        BigDouble.Max(BigDouble.Pow(10, 24), maxOwned * 2));
+                }
+                BigDouble carryLimit = ConsumableSO_Helpers.GetMaximumCarryLoadBig(consumable);
+                object debounce = typeof(ConsumableSO)
+                    .GetField("DebounceGain", BindingFlags.Static | BindingFlags.NonPublic)
+                    ?.GetValue(null);
+                ResetDebounceFrame(debounce);
+                BigDouble amount = BigDouble.Pow(10, 26);
+                bool result = ConsumableSO_Helpers.GainBig(
+                    consumable,
+                    ScalingInfo.Basic(1, 100),
+                    amount,
+                    isFree: false,
+                    checkDebounce: false);
+                BigDouble quantity = ConsumableSO_Helpers.GetQuantity(consumable);
+                BigDouble maximum = ConsumableSO_Helpers.GetMaximumCarryLoadBig(consumable);
+                Check(!result, "consumable big gain prefix result");
+                Check(quantity > BigDouble.Pow(10, 20),
+                    $"consumable big gain clamped quantity={quantity}");
+                if (maximum > 0)
+                {
+                    Check(quantity <= maximum,
+                        $"consumable big gain overshoot quantity={quantity} max={maximum}");
+                    if (carryVariable != null)
+                    {
+                        Check(quantity >= carryLimit,
+                            $"consumable big gain did not cap quantity={quantity} limit={carryLimit}");
+                    }
+                }
+                UIConsumableRefItem uiItem = Resources.FindObjectsOfTypeAll<UIConsumableRefItem>()
+                    .FirstOrDefault(x => x != null && x.item == consumable && x.quantityElement != null);
+                if (uiItem != null)
+                {
+                    uiItem.RenderContent();
+                    string expected = Utils.BeautifyNumber(BigDoubleBridge.ToOld(quantity));
+                    Check(uiItem.quantityElement.text == expected,
+                        $"consumable big gain ui stale actual={uiItem.quantityElement.text} expected={expected}");
+                }
+                ModLogger.Info(
+                    $"[MultiBuyTest] consumable-big-gain name={consumable.GetName()} qty={quantity} max={maximum} ui={(uiItem != null)}");
+            }
+            catch (Exception exception)
+            {
+                Fail("consumable big gain threw " + exception);
+            }
+            finally
+            {
+                if (carryVariable != null)
+                {
+                    IntVariable_Helpers.SetValue(carryVariable, originalCarry);
+                }
+                RestoreConsumableSnapshots(snapshots);
             }
         }
 
@@ -5205,7 +7577,7 @@ namespace OrbQoLMod.Tests
                 Check(timers.GetCount() == 999998, $"timer partial count={timers.GetCount()}");
                 Check(timers.GetExpiredThisFrame() == 2,
                     $"timer partial expired={timers.GetExpiredThisFrame()}");
-                Debug.Log($"[MultiBuyTest] timer-bulk ms={ms:F3} partialQ={timers.GetCount()}");
+                ModLogger.Info($"[MultiBuyTest] timer-bulk ms={ms:F3} partialQ={timers.GetCount()}");
             }
             catch (Exception exception)
             {
@@ -5261,7 +7633,7 @@ namespace OrbQoLMod.Tests
                 UIValueSelectButton_Helpers.Render(button);
                 Check(button.textElement.text.Contains(Utils.BeautifyNumber(BigDoubleBridge.ToOld(huge))),
                     "selector BigDouble formatting");
-                Debug.Log($"[MultiBuyTest] selector item={variable.GetName()} value={variable.GetDisplayType()} text={button.textElement.text}");
+                ModLogger.Info($"[MultiBuyTest] selector item={variable.GetName()} value={variable.GetDisplayType()} text={button.textElement.text}");
             }
             catch (Exception exception)
             {
@@ -5334,7 +7706,7 @@ namespace OrbQoLMod.Tests
                 }
 
                 Check(checkedCount > 0, "real attribute selectors checked");
-                Debug.Log($"[MultiBuyTest] real-attribute-buy-max checked={checkedCount} huge={hugeCount}");
+                ModLogger.Info($"[MultiBuyTest] real-attribute-buy-max checked={checkedCount} huge={hugeCount}");
             }
             catch (Exception exception)
             {
@@ -5346,6 +7718,242 @@ namespace OrbQoLMod.Tests
             }
         }
 
+        private static void TestSavedStackSidecar()
+        {
+            EquipmentManager manager = EquipmentManager.instance;
+            EquipmentSO equipment = manager?.allEquipment?
+                .FirstOrDefault(x => x != null);
+            if (manager == null || equipment == null)
+            {
+                Skip("saved stack sidecar target missing");
+                return;
+            }
+
+            EquipmentManager_Helpers.SetEquipped(
+                manager, equipment, BigDouble.Pow(10, 10));
+            BigDouble equipped = EquipmentManager_Helpers.GetEquipped(
+                manager, equipment);
+            Check(equipped > int.MaxValue,
+                $"saved stack sidecar capped {equipped}");
+            ModLogger.Info(
+                $"[MultiBuyTest] saved-stack-sidecar name={equipment.GetName()} q={equipped}");
+        }
+        private static void TestWorkshopPurchase()
+        {
+            StructureSO structure = Resources.FindObjectsOfTypeAll<StructureSO>()
+                .FirstOrDefault(x => x != null
+                    && x.structureType != null
+                    && (x.structureType.GetName() ?? string.Empty)
+                        .IndexOf("Workshop", StringComparison.OrdinalIgnoreCase) >= 0);
+            if (structure == null)
+            {
+                Skip("workshop purchase target missing");
+                return;
+            }
+
+            int originalSelection = GlobalVariables.GetMultiBuy().AsInt();
+            BigDouble originalQuantity = StructureSO_LevelHelpers.GetQuantity(structure);
+            BigDouble originalQueued = StructureSO_LevelHelpers.GetQueuedQuantity(structure);
+            BigDouble originalSelfBonus = StructureSO_LevelHelpers.GetSelfBonusLevels(structure);
+            int originalEcho = structure.queuedEchos;
+            int originalCompleted = structure.completedEchos;
+            try
+            {
+                ResetActionQueue();
+                SetSelection(MultiBuy_Helpers.MaxOption);
+                long started = System.Diagnostics.Stopwatch.GetTimestamp();
+                structure.Purchase(false);
+                double ms = (System.Diagnostics.Stopwatch.GetTimestamp() - started)
+                    * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                BigDouble queued = StructureSO_LevelHelpers.GetQueuedQuantity(structure);
+                Check(ms < 1000.0, $"workshop purchase slow={ms:F1}ms queued={queued}");
+                ModLogger.Info($"[MultiBuyTest] workshop-purchase name={structure.GetName()} queued={queued} ms={ms:F3}");
+
+                ResetActionQueue();
+                StructureSO_LevelHelpers.SetQuantity(structure, originalQuantity);
+                StructureSO_LevelHelpers.SetQueuedQuantity(structure, originalQueued);
+                BigDouble amount = BigDouble.Pow(10, 12);
+                long startedDevelop = System.Diagnostics.Stopwatch.GetTimestamp();
+                StructureSO_Helpers.IncrementQuantityBig(structure, amount);
+                if (StructureSO_Helpers.GetBuffer(structure) > 0)
+                {
+                    structure.ClearBufferDevelopedQuantity();
+                }
+                double developMs = (System.Diagnostics.Stopwatch.GetTimestamp() - startedDevelop)
+                    * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
+                Check(developMs < 1000.0,
+                    $"workshop develop slow={developMs:F1}ms amount={amount}");
+                ModLogger.Info($"[MultiBuyTest] workshop-develop name={structure.GetName()} amount={amount} ms={developMs:F3}");
+            }
+            catch (Exception exception)
+            {
+                Fail("workshop purchase threw " + exception);
+            }
+            finally
+            {
+                ResetActionQueue();
+                StructureSO_LevelHelpers.SetQuantity(structure, originalQuantity);
+                StructureSO_LevelHelpers.SetQueuedQuantity(structure, originalQueued);
+                StructureSO_LevelHelpers.SetSelfBonusLevels(structure, originalSelfBonus);
+                structure.queuedEchos = originalEcho;
+                structure.completedEchos = originalCompleted;
+                structure.ApplyRankEffects();
+                structure.ApplyRankCostMods();
+                structure.ApplyDrain();
+                GlobalVariables.GetMultiBuy().SetValue(originalSelection);
+            }
+        }
+
+        private static void TestRankEffectDisplay()
+        {
+            StructureSO structure = Resources.FindObjectsOfTypeAll<StructureSO>()
+                .FirstOrDefault(x => x != null
+                    && (x.GetName() ?? string.Empty)
+                        .IndexOf("Wood Axe", StringComparison.OrdinalIgnoreCase) >= 0)
+                ?? Resources.FindObjectsOfTypeAll<StructureSO>()
+                    .FirstOrDefault(x => x != null);
+            if (structure == null)
+            {
+                Skip("rank effect display target missing");
+                return;
+            }
+
+            TooltipNode node = structure.GetModifierDisplayNode(
+                new UpgradeableObject.ModifierReference(0, "AttributeRankEffectMod"));
+            string text = string.Join(" ", FlattenTooltip(node).Select(x => x.text).Where(x => !string.IsNullOrEmpty(x)));
+            ModLogger.Info($"[MultiBuyTest] rank-effect-display {structure.GetName()} text={text}");
+            Check(!text.Contains("xe-"),
+                $"rank effect still shows raw negative multiplier: {text}");
+        }
+        private static void TestConsumableScrollDiagnostic()
+        {
+            foreach (ConsumableSO consumable in Resources.FindObjectsOfTypeAll<ConsumableSO>())
+            {
+                if (consumable == null || consumable.GetQuantity() <= 0)
+                {
+                    continue;
+                }
+
+                string name = consumable.GetName() ?? string.Empty;
+                if (name.IndexOf("Scroll", StringComparison.OrdinalIgnoreCase) < 0)
+                {
+                    continue;
+                }
+
+                ConsumableCount count = ConsumableSO_Helpers.GetStrongest(
+                    consumable.consumableCounts);
+                if (count == null)
+                {
+                    continue;
+                }
+
+                BigDouble bonus = BigDoubleBridge.ToNew(
+                    consumable.bonusLevels.AsBigDouble());
+                BigDouble scalingLevel = BigDoubleBridge.ToNew(
+                    consumable.GetCountScalingInfo(count).GetLevel());
+                string tooltip = string.Join(" ", consumable
+                    .GetTrueTooltipNodes(count)
+                    .SelectMany(FlattenTooltip)
+                    .Select(node => node.text)
+                    .Where(text => !string.IsNullOrEmpty(text)));
+                ModLogger.Info(
+                    $"[MultiBuyTest] scroll-diag name={name} qty={ConsumableSO_Helpers.GetQuantity(consumable)} maxLv={ConsumableSO_Helpers.GetMaxCreatedLevel(consumable)} countLv={ConsumableSO_Helpers.GetLevel(count)} bonus={bonus} scaleLv={scalingLevel} tooltip={tooltip}");
+
+                if (name.IndexOf("Investment", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    BigDouble beforeQuantity = ConsumableSO_Helpers.GetQuantity(consumable);
+                    BigDouble beforeCount = ConsumableCount_Helpers.GetQuantity(count);
+                    try
+                    {
+                        FieldInfo debounce = typeof(ConsumableSO).GetField(
+                            "DebounceGain",
+                            BindingFlags.Static | BindingFlags.NonPublic);
+                        DebounceFrame debounceFrame =
+                            debounce?.GetValue(null) as DebounceFrame;
+                        debounceFrame?.CheckReset();
+                        debounceFrame?.GetType()
+                            .GetField("count",
+                                BindingFlags.Instance | BindingFlags.NonPublic)
+                            ?.SetValue(debounceFrame, 0);
+
+                        ConsumableSO_Helpers.Gain(consumable, count.GetScaling(), 1500000000, false);
+                        ConsumableSO_Helpers.Gain(consumable, count.GetScaling(), 1500000000, false);
+                        BigDouble afterQuantity = ConsumableSO_Helpers.GetQuantity(consumable);
+                        Check(afterQuantity > int.MaxValue,
+                            $"consumable gain capped {afterQuantity}");
+                        ModLogger.Info(
+                            $"[MultiBuyTest] consumable-gain-unbound {beforeQuantity}->{afterQuantity}");
+                    }
+                    finally
+                    {
+                        ConsumableCount_Helpers.SetQuantityRaw(count, beforeCount);
+                        ConsumableSO_Helpers.SetQuantityRaw(consumable, beforeQuantity);
+                    }
+                }
+            }
+        }
+        private static void TestStructureGainUnbound()
+        {
+            StructureSO structure = Resources.FindObjectsOfTypeAll<StructureSO>()
+                .FirstOrDefault(x => x != null
+                    && x.structureType?.developEffects != null
+                    && x.structureType.developEffects.Any(block => block
+                        .GetAllEffectScripts<ResourceSO.InstantEffect>()
+                        .Any(effect => effect.effectType == "Gain"
+                            && effect.resource != null)));
+            if (structure == null)
+            {
+                Skip("structure gain target missing");
+                return;
+            }
+
+            BigDouble originalQuantity = StructureSO_LevelHelpers.GetQuantity(structure);
+            BigDouble originalQueued = StructureSO_LevelHelpers.GetQueuedQuantity(structure);
+            BigDouble originalBuffer = StructureSO_Helpers.GetBuffer(structure);
+            List<ResourceSnapshot> snapshot = CaptureResources();
+            try
+            {
+                SetResources(BigDouble.Zero, true);
+                StructureSO_LevelHelpers.SetQuantity(structure, BigDouble.Zero);
+                StructureSO_LevelHelpers.SetQueuedQuantity(structure, BigDouble.Zero);
+                StructureSO_Helpers.SetBuffer(structure, BigDouble.Zero);
+
+                BigDouble amount = BigDouble.Pow(10, 12);
+                StructureSO_Helpers.IncrementQuantityBig(structure, amount);
+                if (StructureSO_Helpers.GetBuffer(structure) > 0)
+                {
+                    structure.ClearBufferDevelopedQuantity();
+                }
+
+                ResourceSO best = null;
+                BigDouble bestQuantity = BigDouble.Zero;
+                foreach (ResourceSO resource in Resources.FindObjectsOfTypeAll<ResourceSO>())
+                {
+                    if (resource == null)
+                    {
+                        continue;
+                    }
+                    BigDouble quantity = BigDoubleBridge.ToNew(resource.quantity);
+                    if (quantity > bestQuantity)
+                    {
+                        best = resource;
+                        bestQuantity = quantity;
+                    }
+                }
+
+                Check(bestQuantity > int.MaxValue,
+                    $"structure gain capped {best?.GetName()} {bestQuantity}");
+                ModLogger.Info(
+                    $"[MultiBuyTest] structure-gain name={structure.GetName()} resource={best?.GetName()} quantity={bestQuantity}");
+            }
+            finally
+            {
+                RestoreResources(snapshot);
+                StructureSO_LevelHelpers.SetQuantity(structure, originalQuantity);
+                StructureSO_LevelHelpers.SetQueuedQuantity(structure, originalQueued);
+                StructureSO_Helpers.SetBuffer(structure, originalBuffer);
+            }
+        }
         private static void TestStructureBigGains()
         {
             StructureSO structure = Resources.FindObjectsOfTypeAll<StructureSO>()
@@ -5421,7 +8029,7 @@ namespace OrbQoLMod.Tests
                 if (wizardryXp != null)
                 {
                     BigDouble xpAfter = BigDoubleBridge.ToNew(wizardryXp.quantity);
-                    Debug.Log($"[MultiBuyTest] wizardry-xp value={xpAfter}");
+                    ModLogger.Info($"[MultiBuyTest] wizardry-xp value={xpAfter}");
                     Check(xpAfter >= amount * 0.99,
                         $"wizardry xp gain {xpAfter} expected {amount}");
                     Check(xpAfter > int.MaxValue, $"wizardry xp capped {xpAfter}");
@@ -5442,7 +8050,7 @@ namespace OrbQoLMod.Tests
                     BigDouble gain = BigDoubleBridge.ToNew(snapshot.Advancement.xp) - snapshot.Xp;
                     if (gain > 0)
                     {
-                        Debug.Log($"[MultiBuyTest] progression {snapshot.Advancement.GetName()} +{gain}");
+                        ModLogger.Info($"[MultiBuyTest] progression {snapshot.Advancement.GetName()} +{gain}");
                     }
                 }
 
@@ -5454,7 +8062,7 @@ namespace OrbQoLMod.Tests
                     Check(gain > int.MaxValue, $"wizardry xp capped {gain}");
                 }
 
-                Debug.Log($"[MultiBuyTest] structure-gains attr={attributesAfter} gain={attributeGain} stat={statBlock?.GetCurrentProgress().GetCurrent()}");
+                ModLogger.Info($"[MultiBuyTest] structure-gains attr={attributesAfter} gain={attributeGain} stat={statBlock?.GetCurrentProgress().GetCurrent()}");
             }
             catch (Exception exception)
             {
@@ -5524,7 +8132,7 @@ namespace OrbQoLMod.Tests
                     || xp - originalXp > 0,
                     $"advancement gain lost levels={levels} xp={xp}");
                 Check(levels >= originalLevels, $"advancement levels decreased {levels}");
-                Debug.Log($"[MultiBuyTest] advancement {advancement.GetName()} levels={levels} xp={xp}");
+                ModLogger.Info($"[MultiBuyTest] advancement {advancement.GetName()} levels={levels} xp={xp}");
 
                 advancement.levels = BigDoubleBridge.ToOld(int.MaxValue);
                 advancement.xp = BigDoubleBridge.ToOld(BigDouble.Zero);
@@ -5533,7 +8141,35 @@ namespace OrbQoLMod.Tests
                 BigDouble highLevels = BigDoubleBridge.ToNew(advancement.levels);
                 Check(highLevels >= int.MaxValue,
                     $"advancement high level overflow {highLevels}");
-                Debug.Log($"[MultiBuyTest] advancement high levels={highLevels} xp={BigDoubleBridge.ToNew(advancement.xp)}");
+                ModLogger.Info($"[MultiBuyTest] advancement high levels={highLevels} xp={BigDoubleBridge.ToNew(advancement.xp)}");
+
+                List<TooltipNode> tooltip = advancement.GetTooltipNodes();
+                string levelText = tooltip?.FirstOrDefault()?.text ?? string.Empty;
+                if (highLevels > int.MaxValue)
+                {
+                    Check(!levelText.Contains("2147483647"),
+                        $"advancement tooltip int cap: {levelText}");
+                    Check(levelText.Contains(
+                            Utils.BeautifyNumber(BigDoubleBridge.ToOld(highLevels))),
+                        $"advancement tooltip missing big level: {levelText}");
+                }
+
+                AdvancementSO.AdvancementInstantEffect gainXpEffect = AdvancementSO.All
+                    .Where(x => x?.advancementEffects != null)
+                    .SelectMany(x => x.advancementEffects)
+                    .OfType<AdvancementSO.AdvancementInstantEffect>()
+                    .FirstOrDefault(x => x.effectType == "GainXp" && x.advancement != null);
+                if (gainXpEffect != null)
+                {
+                    EffectExecutionInfo info = EffectExecutionInfo.CreatePersistent(
+                        gainXpEffect.advancement.GetScalingInfo());
+                    string xpText = string.Join(" ", gainXpEffect.GetTooltipNodes(info)
+                        .SelectMany(FlattenTooltip)
+                        .Select(x => x.text)
+                        .Where(x => !string.IsNullOrEmpty(x)));
+                    Check(!xpText.Contains("2147483647"),
+                        $"advancement xp tooltip int cap: {xpText}");
+                }
             }
             catch (Exception exception)
             {
@@ -5621,9 +8257,9 @@ namespace OrbQoLMod.Tests
                 double statMs = (System.Diagnostics.Stopwatch.GetTimestamp() - statStart)
                     * 1000.0 / System.Diagnostics.Stopwatch.Frequency;
                 Check(statMs < 100.0, $"rating extreme slow={statMs:F1}ms");
-                Debug.Log($"[MultiBuyTest] rating extreme statMs={statMs:F2}");
+                ModLogger.Info($"[MultiBuyTest] rating extreme statMs={statMs:F2}");
 
-                Debug.Log($"[MultiBuyTest] rating baseline={baselineFires} fires={fires} layer={layerFires} extreme={extremeFires} extremeLog={extremeFires.log10()} fraction={fractionFires}");
+                ModLogger.Info($"[MultiBuyTest] rating baseline={baselineFires} fires={fires} layer={layerFires} extreme={extremeFires} extremeLog={extremeFires.log10()} fraction={fractionFires}");
             }
             catch (Exception exception)
             {
@@ -5742,6 +8378,27 @@ namespace OrbQoLMod.Tests
             GlobalVariables.GetMultiBuy().SetValue(selection);
         }
 
+        private static IEnumerable<TooltipNode> FlattenTooltip(TooltipNode node)
+        {
+            if (node == null)
+            {
+                yield break;
+            }
+
+            yield return node;
+            if (node.children == null)
+            {
+                yield break;
+            }
+            foreach (TooltipNode child in node.children)
+            {
+                foreach (TooltipNode nested in FlattenTooltip(child))
+                {
+                    yield return nested;
+                }
+            }
+        }
+
         private static void Check(bool condition, string message)
         {
             if (!condition)
@@ -5753,14 +8410,14 @@ namespace OrbQoLMod.Tests
         private static void Fail(string message)
         {
             failures++;
-            Debug.LogError("[MultiBuyTest] FAIL " + message);
+            ModLogger.Error("[MultiBuyTest] FAIL " + message);
             TestSaveMode.Log("[MultiBuyTest] FAIL " + message);
         }
 
         private static void Skip(string message)
         {
             skips++;
-            Debug.Log("[MultiBuyTest] SKIP " + message);
+            ModLogger.Info("[MultiBuyTest] SKIP " + message);
         }
 
         private static void TestAchievementUnlock()

@@ -1,3 +1,4 @@
+using System;
 using HarmonyLib;
 
 namespace OrbQoLMod.Patches
@@ -45,6 +46,37 @@ namespace OrbQoLMod.Patches
         private static bool Prefix(ResourceCostList __instance, ref bool __result)
         {
             __result = ResourceCostList_Helpers.HasEnough(__instance);
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ResourceCostList), nameof(ResourceCostList.MaximumCostTimes), new Type[0])]
+    internal static class ResourceCostList_MaximumCostTimes
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(
+            ResourceCostList __instance, ref global::BigDouble __result)
+        {
+            if (__instance?.costs == null || __instance.costs.Count == 0)
+            {
+                __result = BigDoubleBridge.ToOld(BigDouble.PositiveInfinity);
+                return false;
+            }
+
+            BigDouble left = BigDouble.PositiveInfinity;
+            foreach (ResourceTuple cost in __instance.costs)
+            {
+                if (cost.resource == null)
+                {
+                    continue;
+                }
+
+                left = BigDouble.Min(
+                    left,
+                    BigDoubleBridge.ToNew(cost.resource.GetMaxSpends(cost.GetValue())));
+            }
+
+            __result = BigDoubleBridge.ToOld(BigDouble.Max(left, BigDouble.Zero));
             return false;
         }
     }

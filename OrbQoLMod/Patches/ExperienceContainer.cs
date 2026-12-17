@@ -6,6 +6,8 @@ using Newtonsoft.Json;
 using Newtonsoft.Json.Linq;
 using OrbQoLMod.CostModels;
 
+using OrbQoLMod.Helpers;
+
 namespace OrbQoLMod.Patches
 {
     using BigDouble = BreakEternity.BigDouble;
@@ -15,6 +17,7 @@ namespace OrbQoLMod.Patches
         private sealed class Box
         {
             public BigDouble Value;
+            public BigDouble Offset;
             public bool AllowBeyondInt;
         }
 
@@ -83,12 +86,9 @@ namespace OrbQoLMod.Patches
             {
                 value = BigDouble.Zero;
             }
-            else if (BigDouble.IsInfinity(value))
-            {
-                value = value > 0 ? BigDouble.MaxValue : BigDouble.MinValue;
-            }
 
             Box box = Levels.GetValue(container, static _ => new Box());
+            box.Offset = BigDouble.Zero;
             box.Value = value;
             box.AllowBeyondInt |= allowBeyondInt;
             container.currentLevel = value.ToInt();
@@ -110,6 +110,7 @@ namespace OrbQoLMod.Patches
             Box sourceBox = Levels.GetValue(source, static c => new Box { Value = c.currentLevel });
             Box destinationBox = Levels.GetValue(destination, static _ => new Box());
             destinationBox.Value = sourceBox.Value;
+            destinationBox.Offset = sourceBox.Offset;
             destinationBox.AllowBeyondInt = sourceBox.AllowBeyondInt;
             destination.currentLevel = destinationBox.Value.ToInt();
             destination.CacheRequiredXp();
@@ -243,6 +244,17 @@ namespace OrbQoLMod.Patches
             return remainder;
         }
 
+        private static void AddLevelOffset(ExperienceContainer container, BigDouble amount)
+        {
+            if (container == null || !(amount > 0))
+            {
+                return;
+            }
+
+            Box box = Levels.GetValue(container, static c => new Box { Value = c.currentLevel });
+            box.Offset += amount;
+        }
+
         public static BigDouble GainBigLevels(ExperienceContainer container)
         {
             if (container == null)
@@ -260,7 +272,7 @@ namespace OrbQoLMod.Patches
             BigDouble currentLevel = Get(container);
             if (BigDouble.IsNaN(experience) || BigDouble.IsNaN(currentLevel))
             {
-                UnityEngine.Debug.LogWarning(
+                ModLogger.Warn(
                     $"[ScalingModel] NaN state for {Describe(container)} level={currentLevel} xp={experience}; skipping gain");
                 return BigDouble.Zero;
             }
@@ -268,11 +280,12 @@ namespace OrbQoLMod.Patches
             ScalingModel.BucketResult result;
             try
             {
-                result = model.FindAffordable(currentLevel, experience, experience > 0 ? experience : BigDouble.One);
+                result = model.FindAffordable(currentLevel, experience);
+
             }
             catch (System.Exception ex)
             {
-                UnityEngine.Debug.LogWarning(
+                ModLogger.Warn(
                     $"[ScalingModel] Gain calculation failed for {Describe(container)} " +
                     $"level={currentLevel} xp={experience} scaling={container.perLevelScaling} " +
                     $"model={model.Name}: {ex}");
@@ -287,8 +300,19 @@ namespace OrbQoLMod.Patches
             BigDouble newLevel = currentLevel + result.Count;
             if (newLevel == currentLevel)
             {
-                // The level cannot represent this gain (for example +1 at layer 2).
-                return BigDouble.Zero;
+                if (!(result.Cost > 0))
+                {
+                    return BigDouble.Zero;
+                }
+
+                // At layer 2+ a +1 level gain is below BigDouble precision. Consume the
+                // affordable XP and remember the unrepresentable increments in memory so
+                // the level bar resets and LevelMastery/ApplyLevelMastery still fire.
+                AddLevelOffset(container, result.Count);
+                container.experience = ConsumeExperience(experience, result.Cost);
+                container.CacheReadyToLevel();
+                SetLastGained(container, result.Count);
+                return BigDouble.One;
             }
 
             container.experience = ConsumeExperience(experience, result.Cost);
@@ -313,9 +337,8 @@ namespace OrbQoLMod.Patches
 
             BigDouble experience = container.experience;
             BigDouble currentLevel = Get(container);
-            BigDouble maxCount = experience > 0 ? experience : BigDouble.One;
 
-            ScalingModel.BucketResult result = model.FindAffordable(currentLevel, experience, maxCount);
+            ScalingModel.BucketResult result = model.FindAffordable(currentLevel, experience);
             if (result.Count <= 0)
             {
                 return 0;
@@ -324,8 +347,18 @@ namespace OrbQoLMod.Patches
             BigDouble newLevel = currentLevel + result.Count;
             if (newLevel == currentLevel)
             {
-                // The level cannot represent this gain (for example +1 at layer 2).
-                return 0;
+                if (!(result.Cost > 0))
+                {
+                    return 0;
+                }
+
+                // See GainBigLevels: consume the spend and keep the unrepresentable
+                // increments in memory so the bar resets instead of staying full.
+                AddLevelOffset(container, result.Count);
+                container.experience = ConsumeExperience(experience, result.Cost);
+                container.CacheReadyToLevel();
+                SetLastGained(container, result.Count);
+                return 1;
             }
 
             container.experience = ConsumeExperience(experience, result.Cost);
@@ -378,6 +411,25 @@ namespace OrbQoLMod.Patches
         {
             __result = ExperienceContainer_Helpers.ComputeRequiredXp(__instance);
             return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ExperienceContainer), nameof(ExperienceContainer.GetRequiredExperience))]
+    public static class ExperienceContainer_GetRequiredExperience
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ExperienceContainer __instance, ref global::BigDouble __result)
+        {
+            try
+            {
+                __result = BigDoubleBridge.ToOld(
+                    ExperienceContainer_Helpers.ComputeRequiredXp(__instance));
+                return false;
+            }
+            catch
+            {
+                return true;
+            }
         }
     }
 

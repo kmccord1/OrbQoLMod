@@ -3,6 +3,7 @@ using System.Diagnostics;
 using System.IO;
 using BepInEx;
 using HarmonyLib;
+using OrbQoLMod.Helpers;
 using OrbQoLMod.Patches;
 using UnityEngine;
 using UnityEngine.SceneManagement;
@@ -22,9 +23,10 @@ public class Plugin : BaseUnityPlugin
     private void Awake()
     {
         long initTime = Stopwatch.GetTimestamp();
-        Logger.LogInfo("Start init...");
+        ModLogger.Info("Start init...");
 
-        TestSaveMode.Configure(Logger);
+        StackedEntryJson.Install();
+        TestSaveMode.Configure();
 
         HarmonyInstance.PatchAll();
         BigDoublePatch.InitializeStaticValues();
@@ -37,7 +39,7 @@ public class Plugin : BaseUnityPlugin
         }
 
         double initTime2 = (Stopwatch.GetTimestamp() - initTime) * 1000.0 / Stopwatch.Frequency;
-        Logger.LogInfo($"Init done: {initTime2:F2} ms");
+        ModLogger.Info($"Init done: {initTime2:F2} ms");
     }
 
     private void OnSceneLoaded(Scene scene, LoadSceneMode mode)
@@ -119,7 +121,6 @@ public class Plugin : BaseUnityPlugin
     private IEnumerator BootTestSaveScene()
     {
         // Let the initial scene finish loading before swapping to Main.
-        yield return null;
         yield return null;
 
         if (!TestSaveMode.Enabled)

@@ -9,6 +9,32 @@ namespace OrbQoLMod.Patches
 {
     using BigDouble = BreakEternity.BigDouble;
 
+
+    [HarmonyPatch(
+        typeof(Utils),
+        nameof(Utils.GetMagnitude),
+        new[] { typeof(global::BigDouble), typeof(global::BigDouble), typeof(double) })]
+    public static class Utils_GetMagnitude
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(
+            global::BigDouble startValue,
+            global::BigDouble endValue,
+            double magRatio,
+            ref global::BigDouble __result)
+        {
+            BigDouble start = BigDoubleBridge.ToNew(startValue);
+            BigDouble end = BigDoubleBridge.ToNew(endValue);
+            if (start == 0)
+            {
+                start = BigDouble.One;
+            }
+
+            __result = BigDoubleBridge.ToOld(
+                BigDouble.Abs(end / start).log10() / Math.Log10(magRatio));
+            return false;
+        }
+    }
     // clean up number formatting
     [HarmonyPatch(typeof(Utils), "BeautifyNumber", [typeof(global::BigDouble), typeof(bool), typeof(global::BigDouble)])]
     public static class Utils_BeautifyNumber
@@ -49,6 +75,8 @@ namespace OrbQoLMod.Patches
             return false;
         }
     }
+
+
     // clean up number formatting
     [HarmonyPatch(typeof(Utils), "BeautifyNumberNamed", [typeof(global::BigDouble), typeof(bool)])]
     public static class Utils_BeautifyNumberNamed
@@ -82,6 +110,8 @@ namespace OrbQoLMod.Patches
             return false;
         }
     }
+
+
     // clean up number formatting
     [HarmonyPatch(typeof(Utils), "BeautifyNumberScientific", [typeof(global::BigDouble), typeof(bool)])]
     public static class Utils_BeautifyNumberScientific

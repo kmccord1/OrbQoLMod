@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using System.Linq;
 using HarmonyLib;
@@ -14,9 +15,15 @@ namespace OrbQoLMod.Patches
         private sealed class Box
         {
             public BigDouble MasteryLevel;
+            public BigDouble EquippedLevel;
+            public int EquippedMirror;
+            public bool EquippedInitialized;
         }
 
         private static readonly ConditionalWeakTable<EquipmentSO, Box> Levels = new();
+
+        [ThreadStatic]
+        private static bool SuppressEquipSync;
 
         public static BigDouble GetMasteryLevel(EquipmentSO equipment)
         {
@@ -29,7 +36,35 @@ namespace OrbQoLMod.Patches
             return box.MasteryLevel;
         }
 
-        public static void SetMasteryLevelRaw(EquipmentSO equipment, BigDouble value)
+        public static BigDouble GetEquippedLevel(EquipmentSO equipment)
+        {
+            if (equipment == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            Box box = Levels.GetValue(equipment, static e => new Box
+            {
+                MasteryLevel = e.masteryLevel,
+                EquippedLevel = e.equippedLevel,
+                EquippedMirror = e.equippedLevel,
+                EquippedInitialized = true
+            });
+            if (!box.EquippedInitialized)
+            {
+                box.EquippedLevel = equipment.equippedLevel;
+                box.EquippedMirror = equipment.equippedLevel;
+                box.EquippedInitialized = true;
+            }
+            else if (equipment.equippedLevel != box.EquippedMirror)
+            {
+                box.EquippedLevel = equipment.equippedLevel;
+                box.EquippedMirror = equipment.equippedLevel;
+            }
+            return box.EquippedLevel;
+        }
+
+        public static void SetEquippedLevelRaw(EquipmentSO equipment, BigDouble value)
         {
             if (equipment == null)
             {
@@ -40,9 +75,102 @@ namespace OrbQoLMod.Patches
             {
                 value = BigDouble.Zero;
             }
-            else if (BigDouble.IsInfinity(value))
+            value = BigDouble.Max(value, BigDouble.Zero).floor();
+
+            Box box = Levels.GetValue(equipment, static e => new Box
             {
-                value = value > 0 ? BigDouble.MaxValue : BigDouble.MinValue;
+                MasteryLevel = e.masteryLevel,
+                EquippedLevel = e.equippedLevel,
+                EquippedMirror = e.equippedLevel,
+                EquippedInitialized = true
+            });
+            box.EquippedLevel = value;
+            box.EquippedInitialized = true;
+            equipment.equippedLevel = value.ToInt();
+            box.EquippedMirror = equipment.equippedLevel;
+        }
+
+        public static BigDouble GetLevelBig(EquipmentSO equipment)
+        {
+            if (equipment == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            BigDouble instances = GetEquippedLevel(equipment);
+            BigDouble level = BigDoubleBridge.ToNew(
+                equipment.instanceScaling.GetLevelMod(BigDoubleBridge.ToOld(instances)).Adjust(1))
+                + equipment.GetBaseLevel();
+            return BigDouble.Max(level, BigDouble.Zero);
+        }
+
+        public static BigDouble GetPowerBig(EquipmentSO equipment)
+        {
+            if (equipment == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            BigDouble instances = GetEquippedLevel(equipment);
+            return BigDoubleBridge.ToNew(equipment.GetBasePower())
+                * BigDoubleBridge.ToNew(equipment.instanceScaling.GetPowerPercent(
+                    BigDoubleBridge.ToOld(instances), equipment.GetInstanceRarity()));
+        }
+
+        public static BigDouble GetMaxLevelBig(EquipmentSO equipment)
+        {
+            if (equipment == null || equipment.equipmentType == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            ModifierRecord record = new(
+                from type in equipment.GetAllGlobalEquipmentTypes()
+                select type.GetBonusUsage());
+            return BigDoubleBridge.ToNew(record.Adjust(equipment.equipmentType.baseUsage));
+        }
+
+        public static void EquipBig(EquipmentSO equipment, BigDouble level)
+        {
+            if (equipment == null)
+            {
+                return;
+            }
+
+            level = BigDouble.Max(level.floor(), BigDouble.Zero);
+            if (GetEquippedLevel(equipment) == level)
+            {
+                return;
+            }
+
+            SetEquippedLevelRaw(equipment, level);
+            equipment.equippedLevel = level > 0 ? 0 : 1;
+            SuppressEquipSync = true;
+            try
+            {
+                equipment.Equip(level.ToInt());
+            }
+            finally
+            {
+                SuppressEquipSync = false;
+            }
+        }
+
+        public static bool ShouldSyncEquip()
+        {
+            return !SuppressEquipSync;
+        }
+
+        public static void SetMasteryLevelRaw(EquipmentSO equipment, BigDouble value)
+        {
+            if (equipment == null)
+            {
+                return;
+            }
+
+            if (BigDouble.IsNaN(value))
+            {
+                value = BigDouble.Zero;
             }
 
             Box box = Levels.GetValue(equipment, static _ => new Box());
@@ -321,6 +449,145 @@ namespace OrbQoLMod.Patches
         private static void Postfix()
         {
             EquipmentMastery_Helpers.Repair(Player.GetTotalEquipmentMastery());
+        }
+    }
+
+    [HarmonyPatch(typeof(EquipmentSO), nameof(EquipmentSO.Equip))]
+    internal static class EquipmentSO_Equip
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(EquipmentSO __instance, int atLevel)
+        {
+            if (EquipmentSO_Helpers.ShouldSyncEquip())
+            {
+                EquipmentSO_Helpers.SetEquippedLevelRaw(__instance, atLevel);
+            }
+            return true;
+        }
+    }
+
+    [HarmonyPatch(typeof(EquipmentSO), nameof(EquipmentSO.ApplyCost))]
+    internal static class EquipmentSO_ApplyCost
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(EquipmentSO __instance)
+        {
+            BigDouble equipped = EquipmentSO_Helpers.GetEquippedLevel(__instance);
+            __instance.usageCost
+                .Multiply(__instance.CanUseEffectively() ? 1.0 : 2.0)
+                .Multiply(BigDoubleBridge.ToOld(equipped))
+                .PerformUsage(__instance.GetGuid());
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(EquipmentSO), nameof(EquipmentSO.GetCurrentScalingInfo))]
+    internal static class EquipmentSO_GetCurrentScalingInfo
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(EquipmentSO __instance, ref ScalingInfo __result)
+        {
+            __result = ScalingInfo.Basic(
+                BigDoubleBridge.ToOld(EquipmentSO_Helpers.GetLevelBig(__instance)),
+                BigDoubleBridge.ToOld(EquipmentSO_Helpers.GetPowerBig(__instance)));
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(EquipmentSO), nameof(EquipmentSO.GetPower))]
+    internal static class EquipmentSO_GetPower
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(EquipmentSO __instance, ref global::BigDouble __result)
+        {
+            __result = BigDoubleBridge.ToOld(
+                EquipmentSO_Helpers.GetPowerBig(__instance));
+            return false;
+        }
+    }
+
+
+
+    [HarmonyPatch(typeof(EquipmentSO), "GetLeveledName")]
+    internal static class EquipmentSO_GetLeveledName
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(EquipmentSO __instance, ref string __result)
+        {
+            BigDouble level = EquipmentSO_Helpers.GetEquippedLevel(__instance);
+            if (!(level > 1))
+            {
+                __result = __instance.GetName();
+                return false;
+            }
+            __result = __instance.GetName() + " " + Utils.Colorize(
+                $"(+{Utils.BeautifyNumber(BigDoubleBridge.ToOld(level))})",
+                GlobalVariables.GetEmphasisColor());
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(EquipmentSO), "GetLeveledDisplayType")]
+    internal static class EquipmentSO_GetLeveledDisplayType
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(EquipmentSO __instance, ref string __result)
+        {
+            __result = "Lv "
+                + Utils.BeautifyNumber(BigDoubleBridge.ToOld(
+                    EquipmentSO_Helpers.GetEquippedLevel(__instance)))
+                + " " + __instance.GetDisplayType();
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(EquipmentSO), "GetLeveledTooltipNodes")]
+    internal static class EquipmentSO_GetLeveledTooltipNodes
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(EquipmentSO __instance, ref List<TooltipNode> __result)
+        {
+            List<TooltipNode> list = new();
+            if (__instance.GetMaxLevel() > 1)
+            {
+                list.Add(__instance.instanceScaling.GetScalingNode(
+                    __instance.GetInstanceRarity()));
+            }
+            if (__instance.discRarityLevel > 0)
+            {
+                list.Add(GlobalVariables.GetAttribute("EnhancementEquipment")
+                    .CreateMultNode(__instance.discRarityLevel)
+                    .SetTooltipable(__instance.GetEnhancementTooltip()));
+            }
+            list.AddRange(EffectBlock.GetAllTooltipNodes(
+                __instance.equipEffects,
+                __instance.CreateExecInfo(ScalingInfo.Basic(
+                    BigDoubleBridge.ToOld(
+                        EquipmentSO_Helpers.GetLevelBig(__instance)),
+                    BigDoubleBridge.ToOld(
+                        EquipmentSO_Helpers.GetPowerBig(__instance))))));
+            __result = list;
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(EquipmentSO), nameof(EquipmentSO.CreateEquipTooltip))]
+    internal static class EquipmentSO_CreateEquipTooltip
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(
+            EquipmentSO __instance,
+            EquipmentListVariable equippedItems,
+            ref OverwriteTooltip __result)
+        {
+            __result = new OverwriteTooltip(__instance)
+                .SetUpdateTooltipObservable(equippedItems.GetStackObservable())
+                .SetDisplayType(() => "Lv " + Utils.BeautifyNumber(
+                    BigDoubleBridge.ToOld(EquipmentSO_Helpers.GetEquippedLevel(__instance)))
+                    + " " + __instance.GetDisplayType())
+                .SetTooltipNodes(() => __instance.GetLeveledTooltipNodes(1))
+                .SetRequirements(() => __instance.GetEquipRequirements(equippedItems));
+            return false;
         }
     }
 }

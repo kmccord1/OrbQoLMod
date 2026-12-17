@@ -88,6 +88,8 @@ namespace OrbQoLMod.Patches
     [HarmonyPatch(typeof(ActionableListVariable), "Process")]
     internal static class ActionManager_Process
     {
+        private const int MaxCompletionsPerSlot = 10000;
+
         [HarmonyPrefix]
         private static bool Prefix(ActionableListVariable __instance, float processTime)
         {
@@ -102,20 +104,46 @@ namespace OrbQoLMod.Patches
                 return false;
             }
 
-            int parallel = 1;
+            int count = list.Count;
+            if (count <= 0)
+            {
+                return false;
+            }
+
+            int parallel = count;
             if (list.queueListVariable != null)
             {
-                parallel = Math.Max(1, Math.Min(list.queueListVariable.GetMax(), list.Count));
+                parallel = Math.Max(
+                    1, Math.Min(list.queueListVariable.GetMax(), count));
+            }
+            parallel = Math.Min(parallel, count);
+
+            IActionable[] slots = new IActionable[parallel];
+            for (int slot = 0; slot < parallel; slot++)
+            {
+                slots[slot] = list[slot];
             }
 
             bool changed = false;
-            for (int slot = 0; slot < parallel; slot++)
+            for (int slot = 0; slot < slots.Length; slot++)
             {
+                IActionable actionable = slots[slot];
+                if (actionable == null)
+                {
+                    continue;
+                }
+
                 BigDouble budget = BigDoubleBridge.ToNew(processTime);
                 int guard = 0;
-                while (list.Count > slot && budget > 0 && guard++ < 10000)
+                while (budget > 0 && guard++ < MaxCompletionsPerSlot)
                 {
-                    IActionable actionable = list[slot];
+                    BigDouble stacks = StackableListVariable_Helpers.GetStacksBig(
+                        list, actionable);
+                    if (stacks <= 0)
+                    {
+                        break;
+                    }
+
                     BigDouble speed = BigDoubleBridge.ToNew(actionable.GetBuildSpeed().AsPercent());
                     if (!(speed > 0))
                     {
@@ -124,8 +152,6 @@ namespace OrbQoLMod.Patches
 
                     BigDouble actionTime = BigDoubleBridge.ToNew(actionable.actionTime);
                     BigDouble perCompletion = actionTime / speed;
-                    BigDouble stacks = StackableListVariable_Helpers.GetStacksBig(
-                        list, actionable);
                     BigDouble maxCompletions = ActionableListVariable_Helpers.GetMaxCompletions(
                         actionable, stacks);
                     if (maxCompletions <= 0)

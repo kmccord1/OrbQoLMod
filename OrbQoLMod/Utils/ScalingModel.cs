@@ -6,6 +6,8 @@ using OrbQoLMod.Patches;
 using Requirements;
 using UnityEngine;
 
+using OrbQoLMod.Helpers;
+
 namespace OrbQoLMod.CostModels
 {
     using BigDouble = BreakEternity.BigDouble;
@@ -290,6 +292,10 @@ namespace OrbQoLMod.CostModels
 
             return clone.GetValue();
         }
+
+        internal static ValueModifierList GetEffectiveLevelListForTests(
+            ResourceSO resource, ValueModifierList levelList)
+            => GetEffectiveLevelList(resource, levelList);
 
         private static bool TryDetectRoundTo(Func<global::BigDouble, global::BigDouble> modifyReqFunc, out BigDouble roundTo)
         {
@@ -591,7 +597,7 @@ namespace OrbQoLMod.CostModels
             }
             if (BigDouble.IsInfinity(left) || BigDouble.IsInfinity(right))
             {
-                return BigDouble.MaxValue;
+                return BigDouble.PositiveInfinity;
             }
 
             BigDouble high = left > right ? left : right;
@@ -608,11 +614,15 @@ namespace OrbQoLMod.CostModels
         internal BigDouble Log10CostForTests(BigDouble level) => Log10CostAt(level);
 
         internal BigDouble EstimateForTests(
-            BigDouble startLevel, BigDouble availableXp, BigDouble maxCount)
-            => EstimateCount(startLevel, availableXp, maxCount);
+            BigDouble startLevel, BigDouble availableXp)
+            => EstimateCount(startLevel, availableXp);
 
         internal BigDouble Log10CumulativeForTests(BigDouble startLevel, BigDouble count)
             => Log10CumulativeCost(startLevel, count);
+
+        internal BigDouble BaseCostForTests => baseCost;
+
+        internal BigDouble SlopeForTests => slope;
 
         private BigDouble Log10CostAt(BigDouble level)
         {
@@ -805,7 +815,7 @@ namespace OrbQoLMod.CostModels
                     return baseCost * (BigDouble.One + slope * level);
 
                 default:
-                    return BigDouble.MaxValue;
+                    return BigDouble.PositiveInfinity;
             }
         }
 
@@ -896,7 +906,7 @@ namespace OrbQoLMod.CostModels
             BigDouble last = CostAt(endLevel);
             if (BigDouble.IsNaN(last) || BigDouble.IsInfinity(last) || last <= 0)
             {
-                return BigDouble.MaxValue;
+                return BigDouble.PositiveInfinity;
             }
 
             // Tail is a one-shot geometric factor. For the reduction models the
@@ -980,21 +990,16 @@ namespace OrbQoLMod.CostModels
             }
         }
 
-        public BucketResult FindAffordable(BigDouble startLevel, BigDouble availableXp, BigDouble maxCount)
+        public BucketResult FindAffordable(BigDouble startLevel, BigDouble availableXp)
         {
-            if (maxCount < 1 || BigDouble.IsNaN(availableXp) || availableXp <= 0)
+            if (BigDouble.IsNaN(availableXp) || availableXp <= 0)
             {
                 return new BucketResult(BigDouble.Zero, BigDouble.Zero);
             }
 
-            if (BigDouble.IsInfinity(availableXp) && availableXp > 0)
-            {
-                return new BucketResult(maxCount, CumulativeCost(startLevel, maxCount));
-            }
-
             if (availableXp.layer >= 2 || startLevel.layer >= 2)
             {
-                return FindAffordableLog(startLevel, availableXp, maxCount);
+                return FindAffordableLog(startLevel, availableXp);
             }
 
             BigDouble firstCost = CostAt(startLevel);
@@ -1003,29 +1008,41 @@ namespace OrbQoLMod.CostModels
                 return new BucketResult(BigDouble.Zero, BigDouble.Zero);
             }
 
-            BigDouble estimate = EstimateCount(startLevel, availableXp, maxCount);
+            BigDouble estimate = EstimateCount(startLevel, availableXp);
+
+            // The non-log refinement only nudges by a few levels and then
+            // halves. It cannot locate a huge count whose estimate is off by
+            // even a small relative amount, and it cannot shrink a count that
+            // the estimate overshot by many orders of magnitude. Rounding is
+            // already sub-precision past DirectSumLimit (CumulativeCost uses
+            // the smooth formula there), so switch to the O(1) log-space
+            // solver for any bulk count it would have to refine.
+            if (estimate >= BigDouble.Pow10(30))
+            {
+                return FindAffordableLog(startLevel, availableXp);
+            }
+
             if (startLevel > 1_000_000 && firstCost > 0)
             {
-                // Absolute-level estimates collapse once the current level is
-                // already near them. At high levels the marginal cost at the
-                // current level is the reliable first-order estimate.
+                // The marginal cost at the current level is an upper bound on
+                // the affordable count (every level costs at least the first
+                // one), so only use it to cap an estimate that is too high.
+                // It is a count, not an absolute level: never compare it with
+                // startLevel.
                 BigDouble marginalEstimate = availableXp / firstCost;
                 if (marginalEstimate < 1)
                 {
                     marginalEstimate = BigDouble.One;
                 }
-                if (marginalEstimate < estimate || estimate <= startLevel)
+                if (marginalEstimate < estimate
+                    || estimate <= BigDouble.One)
                 {
                     estimate = marginalEstimate;
-                }
-                if (estimate > maxCount)
-                {
-                    estimate = maxCount;
                 }
             }
 
             BigDouble count = BigDouble.Floor(
-                Refine(startLevel, availableXp, estimate, maxCount));
+                Refine(startLevel, availableXp, estimate));
             if (count <= 0)
             {
                 return new BucketResult(BigDouble.Zero, BigDouble.Zero);
@@ -1039,7 +1056,7 @@ namespace OrbQoLMod.CostModels
             return new BucketResult(count, SanitizeCost(cost));
         }
 
-        private BigDouble EstimateCount(BigDouble startLevel, BigDouble availableXp, BigDouble maxCount)
+        private BigDouble EstimateCount(BigDouble startLevel, BigDouble availableXp)
         {
             BigDouble estimate;
             switch (kind)
@@ -1084,10 +1101,6 @@ namespace OrbQoLMod.CostModels
             {
                 estimate = BigDouble.One;
             }
-            if (estimate > maxCount)
-            {
-                estimate = maxCount;
-            }
             return estimate;
         }
 
@@ -1099,15 +1112,35 @@ namespace OrbQoLMod.CostModels
             }
 
             BigDouble a = slope / 2;
-            BigDouble b = baseCost + slope * (startLevel - 0.5);
-            BigDouble c = -availableXp;
-            BigDouble discriminant = b * b - 4 * a * c;
+            BigDouble b = baseCost + slope * (startLevel > 0.5
+                ? startLevel - 0.5
+                : BigDouble.Zero);
+            if (!(b > 0))
+            {
+                b = baseCost > 0 ? baseCost : slope;
+            }
+            BigDouble discriminant = b * b + 2 * slope * availableXp;
             if (discriminant < 0)
             {
                 return BigDouble.One;
             }
 
-            BigDouble result = (-b + SafeSqrt(discriminant)) / (2 * a);
+            BigDouble root = SafeSqrt(discriminant);
+            BigDouble denominator = b + root;
+            BigDouble result;
+            if (b > 0 && denominator > 0)
+            {
+                result = 2 * availableXp / denominator;
+            }
+            else
+            {
+                result = (root - b) / (2 * a);
+            }
+            if (BigDouble.IsNaN(result) || result <= 0)
+            {
+                BigDouble first = RawCostAt(startLevel);
+                result = first > 0 ? availableXp / first : BigDouble.One;
+            }
             return result > 0 ? BigDouble.Floor(result) : BigDouble.One;
         }
 
@@ -1118,7 +1151,11 @@ namespace OrbQoLMod.CostModels
                 return BigDouble.One;
             }
 
-            BigDouble first = baseCost * BigDouble.Pow(ratio, startLevel);
+            // Use the real first cost (including any linear factor), not just
+            // baseCost * ratio^startLevel. Linear+geometric models otherwise
+            // overestimate the affordable count by the linear term, which is
+            // enormous at high levels.
+            BigDouble first = RawCostAt(startLevel);
             if (!(first > 0))
             {
                 return BigDouble.One;
@@ -1130,7 +1167,15 @@ namespace OrbQoLMod.CostModels
                 return BigDouble.One;
             }
 
-            return BigDouble.Floor(inside.log(ratio));
+            BigDouble estimate = inside.log(ratio);
+            if (kind == ScalingModelKind.LinearGeometric && slope > 0)
+            {
+                BigDouble startFactor = BigDouble.One + slope * startLevel;
+                BigDouble endFactor = BigDouble.One
+                    + slope * (startLevel + estimate);
+                estimate -= (endFactor / startFactor).log(ratio);
+            }
+            return estimate > 0 ? BigDouble.Floor(estimate) : BigDouble.One;
         }
 
         private BigDouble EstimateExponentialQuadratic(BigDouble startLevel, BigDouble availableXp)
@@ -1202,11 +1247,10 @@ namespace OrbQoLMod.CostModels
         }
 
         private BucketResult FindAffordableLog(
-            BigDouble startLevel, BigDouble availableXp, BigDouble maxCount)
+            BigDouble startLevel, BigDouble availableXp)
         {
             BigDouble logAvail = availableXp.log10();
             BigDouble logBase = Log10(baseCost);
-            BigDouble logMax = maxCount > 0 ? maxCount.log10() : BigDouble.Zero;
             BigDouble logRatio = Log10(ratio);
             BigDouble logN;
 
@@ -1217,7 +1261,26 @@ namespace OrbQoLMod.CostModels
                     break;
 
                 case ScalingModelKind.Linear:
-                    logN = (logAvail + System.Math.Log10(2) - Log10(slope)) / 2;
+                    if (slope > 0)
+                    {
+                        BigDouble b = baseCost + slope * (startLevel > 0
+                            ? startLevel
+                            : BigDouble.Zero);
+                        if (!(b > 0))
+                        {
+                            b = baseCost > 0 ? baseCost : slope;
+                        }
+                        BigDouble logB = Log10(b);
+                        BigDouble logDisc = LogAdd(
+                            2 * logB,
+                            Log10(2 * slope) + logAvail);
+                        BigDouble logDenom = LogAdd(logB, logDisc / 2);
+                        logN = System.Math.Log10(2) + logAvail - logDenom;
+                    }
+                    else
+                    {
+                        logN = logAvail - logBase;
+                    }
                     break;
 
                 case ScalingModelKind.Geometric:
@@ -1284,10 +1347,6 @@ namespace OrbQoLMod.CostModels
             {
                 logN = BigDouble.Zero;
             }
-            if (logMax > 0 && logN > logMax)
-            {
-                logN = logMax;
-            }
 
             for (int i = 0; i < 24; i++)
             {
@@ -1295,10 +1354,6 @@ namespace OrbQoLMod.CostModels
                 if (count < 1)
                 {
                     count = BigDouble.One;
-                }
-                if (count > maxCount)
-                {
-                    count = maxCount;
                 }
 
                 BigDouble logCost = Log10CumulativeCost(startLevel, count);
@@ -1339,10 +1394,6 @@ namespace OrbQoLMod.CostModels
                             {
                                 logN = BigDouble.Zero;
                             }
-                            if (logMax > 0 && logN > logMax)
-                            {
-                                logN = logMax;
-                            }
                             continue;
                         }
                     default:
@@ -1370,26 +1421,17 @@ namespace OrbQoLMod.CostModels
                     logN = BigDouble.Zero;
                     break;
                 }
-                if (logMax > 0 && logN > logMax)
-                {
-                    logN = logMax;
-                }
             }
-
             BigDouble result = Pow10(logN);
             if (result < 1)
             {
                 result = BigDouble.One;
             }
-            if (result > maxCount)
-            {
-                result = maxCount;
-            }
 
-            BigDouble cost = Pow10(Log10CumulativeCost(startLevel, result));
-            if (BigDouble.IsNaN(cost) || cost < 0 || BigDouble.IsInfinity(cost))
+            BigDouble cost = CumulativeCost(startLevel, result);
+            if (BigDouble.IsNaN(cost) || cost < 0)
             {
-                cost = BigDouble.MaxValue;
+                return new BucketResult(BigDouble.Zero, BigDouble.Zero);
             }
             if (cost > availableXp)
             {
@@ -1407,12 +1449,12 @@ namespace OrbQoLMod.CostModels
             }
             if (BigDouble.IsInfinity(exponent))
             {
-                return exponent > 0 ? BigDouble.MaxValue : BigDouble.One;
+                return exponent > 0 ? BigDouble.PositiveInfinity : BigDouble.One;
             }
             return exponent.pow10();
         }
 
-        private BigDouble Refine(BigDouble startLevel, BigDouble availableXp, BigDouble estimate, BigDouble maxCount)
+        private BigDouble Refine(BigDouble startLevel, BigDouble availableXp, BigDouble estimate)
         {
             // One-shot estimate with bounded verification. No binary search:
             // nudge up while the next level is affordable, shrink down while
@@ -1423,20 +1465,170 @@ namespace OrbQoLMod.CostModels
             {
                 count = BigDouble.Zero;
             }
-            if (count > maxCount)
+            if (kind == ScalingModelKind.LinearGeometric
+                || kind == ScalingModelKind.Quadratic
+                || kind == ScalingModelKind.GeometricReduction)
             {
-                count = maxCount;
+                return VerifyCountBounded(startLevel, availableXp, count);
             }
-            return VerifyCount(startLevel, availableXp, count, maxCount);
+            return VerifyCount(startLevel, availableXp, count);
+        }
+
+        private BigDouble VerifyCountBounded(
+            BigDouble startLevel, BigDouble availableXp, BigDouble guess)
+        {
+            BigDouble low = BigDouble.Zero;
+            BigDouble high;
+            BigDouble probe = BigDouble.Floor(guess);
+            if (!(probe > 0))
+            {
+                probe = BigDouble.One;
+            }
+
+            if (IsAffordable(CumulativeCost(startLevel, probe), availableXp))
+            {
+                low = probe;
+                high = probe;
+                BigDouble step = BigDouble.Max(BigDouble.One, BigDouble.Floor(probe / 2));
+                for (int i = 0; i < 128; i++)
+                {
+                    BigDouble next = high + step;
+                    if (!(next > high))
+                    {
+                        break;
+                    }
+                    if (!IsAffordable(CumulativeCost(startLevel, next), availableXp))
+                    {
+                        high = next;
+                        break;
+                    }
+                    low = next;
+                    high = next;
+                    step = step * 2;
+                }
+                if (high <= low)
+                {
+                    return low;
+                }
+            }
+            else
+            {
+                high = probe;
+                for (int i = 0; i < 128 && high > 0; i++)
+                {
+                    BigDouble mid = BigDouble.Floor(high / 2);
+                    if (!(mid > 0))
+                    {
+                        break;
+                    }
+                    if (IsAffordable(CumulativeCost(startLevel, mid), availableXp))
+                    {
+                        low = mid;
+                        break;
+                    }
+                    high = mid;
+                }
+            }
+
+            if (!IsAffordable(CumulativeCost(startLevel, BigDouble.One), availableXp))
+            {
+                return BigDouble.Zero;
+            }
+            if (!(low > 0))
+            {
+                low = BigDouble.One;
+                if (!(high > low))
+                {
+                    high = low + BigDouble.One;
+                    if (IsAffordable(CumulativeCost(startLevel, high), availableXp))
+                    {
+                        return VerifyCountBoundedUp(startLevel, availableXp, low);
+                    }
+                    return low;
+                }
+            }
+
+            for (int i = 0; i < 128; i++)
+            {
+                BigDouble gap = high - low;
+                if (!(gap > 1))
+                {
+                    break;
+                }
+                BigDouble mid = BigDouble.Floor((low + high) / 2);
+                if (!(mid > low) || !(mid < high))
+                {
+                    break;
+                }
+                if (IsAffordable(CumulativeCost(startLevel, mid), availableXp))
+                {
+                    low = mid;
+                }
+                else
+                {
+                    high = mid;
+                }
+            }
+            return low;
+        }
+
+        private BigDouble VerifyCountBoundedUp(
+            BigDouble startLevel, BigDouble availableXp, BigDouble count)
+        {
+            BigDouble low = count;
+            BigDouble high = count;
+            BigDouble step = BigDouble.One;
+            for (int i = 0; i < 128; i++)
+            {
+                BigDouble next = high + step;
+                if (!(next > high))
+                {
+                    break;
+                }
+                if (!IsAffordable(CumulativeCost(startLevel, next), availableXp))
+                {
+                    high = next;
+                    break;
+                }
+                low = next;
+                high = next;
+                step = step * 2;
+            }
+            if (high <= low)
+            {
+                return low;
+            }
+            for (int i = 0; i < 128; i++)
+            {
+                BigDouble gap = high - low;
+                if (!(gap > 1))
+                {
+                    break;
+                }
+                BigDouble mid = BigDouble.Floor((low + high) / 2);
+                if (!(mid > low) || !(mid < high))
+                {
+                    break;
+                }
+                if (IsAffordable(CumulativeCost(startLevel, mid), availableXp))
+                {
+                    low = mid;
+                }
+                else
+                {
+                    high = mid;
+                }
+            }
+            return low;
         }
 
         private BigDouble VerifyCount(
-            BigDouble startLevel, BigDouble availableXp, BigDouble count, BigDouble maxCount)
+            BigDouble startLevel, BigDouble availableXp, BigDouble count)
         {
             for (int i = 0; i < 4; i++)
             {
                 BigDouble next = count + BigDouble.One;
-                if (next > maxCount || !(next > count))
+                if (!(next > count))
                 {
                     break;
                 }
@@ -1446,6 +1638,60 @@ namespace OrbQoLMod.CostModels
                 }
                 count = next;
             }
+            if (count >= 1_000_000)
+            {
+                for (int i = 0; i < 4; i++)
+                {
+                    BigDouble cost = CumulativeCost(startLevel, count);
+                    if (IsAffordable(cost, availableXp))
+                    {
+                        return count;
+                    }
+
+                    BigDouble ratioOfCosts = cost / availableXp;
+                    if (!(ratioOfCosts > 1))
+                    {
+                        break;
+                    }
+
+                    BigDouble excessLevels;
+                    if (ratio > 1 && ratio > 0)
+                    {
+                        excessLevels = ratioOfCosts.log(ratio);
+                    }
+                    else
+                    {
+                        BigDouble last = RawCostAt(startLevel + count - BigDouble.One);
+                        BigDouble derivative = count * last / cost;
+                        if (!(derivative > 0) || BigDouble.IsNaN(derivative))
+                        {
+                            derivative = BigDouble.One;
+                        }
+                        excessLevels = ratioOfCosts > 0
+                            ? count * ratioOfCosts.ln() / derivative
+                            : BigDouble.One;
+                    }
+                    if (!(excessLevels > 0))
+                    {
+                        excessLevels = BigDouble.One;
+                    }
+
+                    BigDouble reduced = count - excessLevels;
+                    if (!(reduced > 0))
+                    {
+                        reduced = BigDouble.Zero;
+                    }
+                    if (!(reduced < count))
+                    {
+                        break;
+                    }
+                    count = BigDouble.Floor(reduced);
+                }
+                return count > 0
+                    ? count
+                    : BigDouble.Zero;
+            }
+
             for (int i = 0; i < 4 && count > 0; i++)
             {
                 if (IsAffordable(CumulativeCost(startLevel, count), availableXp))
@@ -1483,9 +1729,13 @@ namespace OrbQoLMod.CostModels
             }
 
             BigDouble log = value.log10();
-            if (BigDouble.IsNaN(log) || BigDouble.IsInfinity(log))
+            if (BigDouble.IsNaN(log))
             {
-                return BigDouble.MaxValue;
+                return BigDouble.Zero;
+            }
+            if (BigDouble.IsInfinity(log))
+            {
+                return BigDouble.PositiveInfinity;
             }
 
             // BE's sqrt loses precision/throws on very large layer-1 values.
@@ -1521,11 +1771,7 @@ namespace OrbQoLMod.CostModels
         {
             if (BigDouble.IsNaN(cost) || cost < 0)
             {
-                return BigDouble.MaxValue;
-            }
-            if (BigDouble.IsInfinity(cost))
-            {
-                return BigDouble.MaxValue;
+                return BigDouble.PositiveInfinity;
             }
             return cost;
         }
@@ -1638,7 +1884,7 @@ namespace OrbQoLMod.CostModels
                 return;
             }
 
-            Debug.LogWarning(
+            ModLogger.Warn(
                 $"[ScalingModel] Unsupported cost stack for {context}; gains will be 0. " +
                 $"stack={Describe(list)} round={roundTo} reason={reason}");
         }

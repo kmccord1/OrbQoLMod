@@ -2,8 +2,8 @@ using System;
 using System.IO;
 using System.Linq;
 using System.Security.Cryptography;
-using BepInEx.Logging;
 using HarmonyLib;
+using OrbQoLMod.Helpers;
 using UnityEngine;
 
 namespace OrbQoLMod.Tests
@@ -27,8 +27,6 @@ namespace OrbQoLMod.Tests
         public const string SlotFlag = "-testsave-slot";
         private const string TempFolderName = "orbqolmod-testsave";
 
-        private static ManualLogSource logger;
-
         public static bool Enabled { get; private set; }
 
         public static int Slot { get; private set; } = 1;
@@ -40,10 +38,8 @@ namespace OrbQoLMod.Tests
         public static string SaveRequestPath =>
             string.IsNullOrEmpty(TempDirectory) ? null : Path.Combine(TempDirectory, "save-request");
 
-        public static void Configure(ManualLogSource log)
+        public static void Configure()
         {
-            logger = log;
-
             string[] args = Environment.GetCommandLineArgs();
             Enabled = args.Any(arg => string.Equals(arg, Flag, StringComparison.OrdinalIgnoreCase));
             if (!Enabled)
@@ -239,12 +235,12 @@ namespace OrbQoLMod.Tests
 
         public static void Log(string message)
         {
-            logger?.LogInfo("[TestSave] " + message);
+            ModLogger.Info("[TestSave] " + message);
         }
 
         public static void LogError(string message)
         {
-            logger?.LogError("[TestSave] " + message);
+            ModLogger.Error("[TestSave] " + message);
         }
 
         private static int ParseSlot(string[] args)

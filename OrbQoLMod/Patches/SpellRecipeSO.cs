@@ -1,6 +1,8 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using HarmonyLib;
+using OrbQoLMod.Helpers;
+using Stacked;
 using Newtonsoft.Json.Linq;
 
 namespace OrbQoLMod.Patches
@@ -38,10 +40,6 @@ namespace OrbQoLMod.Patches
             if (BigDouble.IsNaN(value))
             {
                 value = BigDouble.Zero;
-            }
-            else if (BigDouble.IsInfinity(value))
-            {
-                value = value > 0 ? BigDouble.MaxValue : BigDouble.MinValue;
             }
 
             LevelBox box = Levels.GetValue(recipe, static _ => new LevelBox());
@@ -293,6 +291,39 @@ namespace OrbQoLMod.Patches
                     }
                 }
             }
+            return false;
+        }
+    }
+    [HarmonyPatch(typeof(SpellRecipeSO), nameof(SpellRecipeSO.GetSpellLevelString))]
+    internal static class SpellRecipeSO_GetSpellLevelString
+    {
+        [HarmonyPostfix]
+        private static void Postfix(ref string __result)
+        {
+            BigDouble level = Spell_Helpers.GetOutputLevelBig();
+            if (level > int.MaxValue)
+            {
+                __result = Utils.BeautifyNumber(BigDoubleBridge.ToOld(level));
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(SpellRecipeSO), nameof(SpellRecipeSO.CreateWith))]
+    internal static class SpellRecipeSO_CreateWith
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(
+            SpellRecipeSO __instance,
+            StackedIdRecord<GlyphSO> glyphs,
+            int level,
+            ref Spell __result)
+        {
+            Spell spell = __instance.Create(level);
+            spell.augmentGlyphRefs = new StackedIdRecord<GlyphSO>(glyphs);
+            GlyphStack_Helpers.CopyQuantities(glyphs, spell.augmentGlyphRefs);
+            spell.Initialize();
+            spell.SetMaxSpellCharges();
+            __result = spell;
             return false;
         }
     }

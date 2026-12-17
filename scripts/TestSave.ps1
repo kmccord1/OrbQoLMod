@@ -14,6 +14,16 @@ $ErrorActionPreference = "Stop"
 $scriptWatch = [System.Diagnostics.Stopwatch]::StartNew()
 $testsEnabled = $env:OOC_MULTIBUY_TEST -eq "1"
 
+function Get-GameLogText {
+    $text = ""
+    if (Test-Path -LiteralPath $bepInExLog) {
+        $text += (Get-Content -LiteralPath $bepInExLog -Raw -ErrorAction SilentlyContinue) + "`n"
+    }
+    if (Test-Path -LiteralPath $unityLog) {
+        $text += (Get-Content -LiteralPath $unityLog -Raw -ErrorAction SilentlyContinue) + "`n"
+    }
+    return $text
+}
 function Write-Step([string]$Message) {
     Write-Host "[testsave] $Message"
 }
@@ -167,7 +177,7 @@ try {
     $deadline = (Get-Date).AddSeconds($ReadyTimeoutSeconds)
     while ((Get-Date) -lt $deadline) {
         if (Test-Path -LiteralPath $bepInExLog) {
-            $logText = Get-Content -LiteralPath $bepInExLog -Raw -ErrorAction SilentlyContinue
+            $logText = Get-GameLogText
             if ($logText) {
                 if ($null -eq $mainSceneMs -and $logText.Contains("[TestSave] scene-loaded=Main")) {
                     $mainSceneMs = $launchWatch.Elapsed.TotalMilliseconds
@@ -198,8 +208,8 @@ try {
         if ($testsEnabled) {
             $testDeadline = (Get-Date).AddSeconds($TestTimeoutSeconds)
             while ((Get-Date) -lt $testDeadline) {
-                if (Test-Path -LiteralPath $bepInExLog) {
-                    $logText = Get-Content -LiteralPath $bepInExLog -Raw -ErrorAction SilentlyContinue
+                if ((Test-Path -LiteralPath $unityLog) -or (Test-Path -LiteralPath $bepInExLog)) {
+                    $logText = Get-GameLogText
                     if ($logText -and $logText.Contains("[MultiBuyTest] DONE")) {
                         $testDoneMs = $launchWatch.Elapsed.TotalMilliseconds
                         $testsFinished = $true
@@ -235,7 +245,7 @@ try {
         $saveDeadline = (Get-Date).AddSeconds($SaveTimeoutSeconds)
         while ((Get-Date) -lt $saveDeadline) {
             if (Test-Path -LiteralPath $bepInExLog) {
-                $logText = Get-Content -LiteralPath $bepInExLog -Raw -ErrorAction SilentlyContinue
+                $logText = Get-GameLogText
                 if ($logText -and $logText.Contains("[TestSave] save-complete")) {
                     $saveCompleteMs = $launchWatch.Elapsed.TotalMilliseconds
                     break
@@ -273,10 +283,8 @@ if (Test-Path -LiteralPath $unityLog) {
     $unityText = Get-Content -LiteralPath $unityLog -Raw -ErrorAction SilentlyContinue
 }
 
-$testSaveLines = @()
-if ($bepInExText) {
-    $testSaveLines = ($bepInExText -split "`r?`n") | Where-Object { $_ -match "\[TestSave\]" }
-}
+$gameLogText = $bepInExText + "`n" + $unityText
+$testSaveLines = ($gameLogText -split "`r?`n") | Where-Object { $_ -match "\[TestSave\]" }
 
 $saveLoaded = $testSaveLines -match "save-loaded=True"
 $exceptions = @()
@@ -344,7 +352,7 @@ Write-Step ("total-ms=" + (Format-Ms $totalWatch.Elapsed.TotalMilliseconds))
 
 $stageLines = @()
 if ($bepInExText) {
-    $stageLines = ($bepInExText -split "`r?`n") | Where-Object { $_ -match "\[MultiBuyTest\] (stage|DONE)" }
+    $stageLines = ($gameLogText -split "`r?`n") | Where-Object { $_ -match "\[MultiBuyTest\] (stage|DONE)" }
 }
 if ($stageLines.Count -gt 0) {
     Write-Host ""
@@ -384,7 +392,7 @@ if ($VerboseLogs) {
     Write-Host ""
     Write-Host "=== BepInEx log tail ==="
     if ($bepInExText) {
-        ($bepInExText -split "`r?`n") | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
+        ($gameLogText -split "`r?`n") | Select-Object -Last 40 | ForEach-Object { Write-Host $_ }
     }
     Write-Host ""
     Write-Host "=== Unity log tail ==="

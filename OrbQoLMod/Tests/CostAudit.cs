@@ -7,6 +7,8 @@ using HarmonyLib;
 using OrbQoLMod.CostModels;
 using UnityEngine;
 
+using OrbQoLMod.Helpers;
+
 namespace OrbQoLMod.Tests
 {
     internal static class CostAudit
@@ -24,7 +26,7 @@ namespace OrbQoLMod.Tests
                 return;
             }
 
-            Debug.Log("[CostAudit] " + message);
+            ModLogger.Info("[CostAudit] " + message);
         }
 
         public static void Dump()
@@ -41,7 +43,7 @@ namespace OrbQoLMod.Tests
             DumpResources(output);
             output.AppendLine("=== EXPERIENCE CONTAINERS ===");
             DumpContainers(output);
-            Debug.Log("[CostAudit]\n" + output);
+            ModLogger.Info("[CostAudit]\n" + output);
             CostModelTests.Run();
         }
 

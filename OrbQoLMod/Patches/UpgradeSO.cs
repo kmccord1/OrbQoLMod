@@ -157,10 +157,6 @@ namespace OrbQoLMod.Patches
             {
                 return BigDouble.Zero;
             }
-            if (BigDouble.IsInfinity(value))
-            {
-                return value > 0 ? BigDouble.MaxValue : BigDouble.Zero;
-            }
             return BigDouble.Max(value, BigDouble.Zero);
         }
     }
@@ -333,7 +329,7 @@ namespace OrbQoLMod.Patches
                     ? BigDoubleBridge.ToNew(cost.resource.GetMissing())
                     : BigDoubleBridge.ToNew(cost.resource.quantity)
                         * BigDoubleBridge.ToNew(cost.resource.quality.AsPercent());
-                BigDouble count = model.FindAffordable(startLevel, available, min).Count;
+                BigDouble count = model.FindAffordable(startLevel, available).Count;
                 min = BigDouble.Min(min, count);
                 if (!(min > 0))
                 {

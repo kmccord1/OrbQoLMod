@@ -3,6 +3,8 @@ using OrbQoLMod.Helpers;
 
 namespace OrbQoLMod.Patches
 {
+    using BigDouble = BreakEternity.BigDouble;
+
     [HarmonyPatch(typeof(UIHarvestType), nameof(UIHarvestType.RenderContent))]
     internal static class UIHarvestType_RenderContent
     {
@@ -68,11 +70,21 @@ namespace OrbQoLMod.Patches
         [HarmonyPostfix]
         private static void Postfix(UIHarvestItem __instance)
         {
-            if (__instance?.quantityText != null)
+            if (__instance?.quantityText == null)
             {
-                __instance.quantityText.text = Utils.BeautifyNumber(
-                    __instance.GetQuantity());
+                return;
             }
+
+            if (__instance.currentList?.itemStack != null && __instance.item != null)
+            {
+                __instance.quantityText.text = Utils.BeautifyNumber(BigDoubleBridge.ToOld(
+                    HarvestElementListVariable_Helpers.GetStacks(
+                        __instance.currentList, __instance.item)));
+                return;
+            }
+
+            __instance.quantityText.text = Utils.BeautifyNumber(
+                __instance.GetQuantity());
         }
     }
 
@@ -105,18 +117,67 @@ namespace OrbQoLMod.Patches
         }
     }
 
+    [HarmonyPatch(typeof(UIEquipmentItem), "CanEquip")]
+    internal static class UIEquipmentItem_CanEquip
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(UIEquipmentItem __instance, ref bool __result)
+        {
+            if (__instance.item == null || __instance.selectedEquipment == null)
+            {
+                return true;
+            }
+
+            if (!__instance.selectedEquipment.Contains(__instance.item)
+                && !__instance.HasTypeRoom())
+            {
+                __result = false;
+                return false;
+            }
+
+            if (!__instance.item.usageCost.HasEnough())
+            {
+                __result = false;
+                return false;
+            }
+
+            Stacked.AbstractStackedEntry<EquipmentSO> entry =
+                __instance.selectedEquipment.itemStack.GetEntry(__instance.item);
+            BigDouble equipped = entry != null
+                ? StackSidecar_Helpers.GetEntryQuantity(entry)
+                : EquipmentSO_Helpers.GetEquippedLevel(__instance.item);
+            __result = EquipmentSO_Helpers.GetMaxLevelBig(__instance.item) - equipped > 0;
+            return false;
+        }
+    }
+
     [HarmonyPatch(typeof(UIEquipmentItem), "GetQuantityString", new[] { typeof(int) })]
     internal static class UIEquipmentItem_GetQuantityString
     {
         [HarmonyPrefix]
         private static bool Prefix(UIEquipmentItem __instance, int quantity, ref string __result)
         {
-            if (__instance.isForEquipping)
+            if (__instance.item == null || __instance.selectedEquipment == null)
             {
                 return true;
             }
 
-            __result = Utils.BeautifyNumber(quantity);
+            Stacked.AbstractStackedEntry<EquipmentSO> entry =
+                __instance.selectedEquipment.itemStack.GetEntry(__instance.item);
+            BigDouble equipped = entry != null
+                ? StackSidecar_Helpers.GetEntryQuantity(entry)
+                : EquipmentSO_Helpers.GetEquippedLevel(__instance.item);
+
+            if (!__instance.isForEquipping)
+            {
+                __result = "Lv " + Utils.BeautifyNumber(BigDoubleBridge.ToOld(equipped));
+                return false;
+            }
+
+            BigDouble remaining = BigDouble.Max(
+                EquipmentSO_Helpers.GetMaxLevelBig(__instance.item) - equipped,
+                BigDouble.Zero);
+            __result = Utils.BeautifyNumber(BigDoubleBridge.ToOld(remaining));
             return false;
         }
     }
@@ -129,7 +190,11 @@ namespace OrbQoLMod.Patches
         {
             if (__instance != null && __instance.item != null && __instance.IsStackable())
             {
-                __result = Utils.BeautifyNumber(__instance.GetTooltipActiveQuantity())
+                BigDouble quantity = BigDouble.Max(
+                    GlyphStack_Helpers.GetStacks(
+                        __instance.selectionCompare, __instance.item),
+                    BigDouble.One);
+                __result = Utils.BeautifyNumber(BigDoubleBridge.ToOld(quantity))
                     + " " + __instance.item.GetDisplayType();
                 return;
             }

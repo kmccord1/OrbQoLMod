@@ -190,32 +190,65 @@ namespace OrbQoLMod.Helpers
             }
 
             BigDouble probe = count;
-            for (int i = 0; i < 32 && probe > 0; i++)
+            for (int i = 0; i < 10 && probe > 0; i++)
             {
-                probe -= BigDouble.One;
-                if (probe <= 0)
-                {
-                    return BigDouble.Zero;
-                }
                 if (HasEnough(costAt(probe)))
                 {
                     return probe;
                 }
+
+                BigDouble ratio = GetAffordabilityRatio(costAt(probe));
+                if (!(ratio > 1))
+                {
+                    return probe;
+                }
+
+                BigDouble reduced = probe / ratio;
+                if (!(reduced < probe))
+                {
+                    reduced = probe - BigDouble.One;
+                }
+                if (!(reduced > 0))
+                {
+                    return BigDouble.Zero;
+                }
+                probe = BigDouble.Floor(reduced);
+            }
+            return probe > 0 ? probe : BigDouble.Zero;
+        }
+
+        private static BigDouble GetAffordabilityRatio(ResourceCostList cost)
+        {
+            BigDouble ratio = BigDouble.One;
+            if (cost?.costs == null)
+            {
+                return ratio;
             }
 
-            for (int i = 0; i < 64 && probe > 1; i++)
+            foreach (ResourceTuple tuple in cost.costs)
             {
-                probe = (probe * 0.5).floor();
-                if (probe <= 0)
+                if (tuple.resource == null)
                 {
-                    return BigDouble.Zero;
+                    continue;
                 }
-                if (HasEnough(costAt(probe)))
+
+                BigDouble value = BigDoubleBridge.ToNew(tuple.GetValue());
+                if (!(value > 0))
                 {
-                    return probe;
+                    continue;
                 }
+
+                BigDouble available = tuple.resource.bandwidthResource
+                    ? BigDoubleBridge.ToNew(tuple.resource.GetMissing())
+                    : BigDoubleBridge.ToNew(tuple.resource.quantity);
+                if (!(available > 0))
+                {
+                    return BigDouble.PositiveInfinity;
+                }
+
+                ratio = BigDouble.Max(ratio, value / available);
             }
-            return BigDouble.Zero;
+            return ratio;
         }
 
         private static bool HasEnough(ResourceCostList cost)

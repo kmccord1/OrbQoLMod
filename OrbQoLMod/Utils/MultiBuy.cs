@@ -217,7 +217,7 @@ namespace OrbQoLMod.Helpers
 
             double elapsedMs = (Stopwatch.GetTimestamp() - startTimestamp) * 1000.0 / Stopwatch.Frequency;
             Entries.Add(new Entry { Site = site, Selection = selection, Count = count, Ms = elapsedMs });
-            UnityEngine.Debug.Log($"[MultiBuy] site={site} selection={selection} count={count} ms={elapsedMs:F3}");
+            ModLogger.Info($"[MultiBuy] site={site} selection={selection} count={count} ms={elapsedMs:F3}");
         }
     }
 }

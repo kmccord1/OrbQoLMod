@@ -1288,14 +1288,25 @@ using UnityEngine;
             // n = (-(a-d/2) + sqrt((a-d/2)^2+2dS))/d
             // where a is actualStart, d is priceAdd and S is resourcesAvailable
             // then floor it and you're done!
+            if (isNaN(resourcesAvailable)) {
+                return resourcesAvailable;
+            }
+            if (isInfinity(resourcesAvailable)) {
+                return resourcesAvailable;
+            }
             var actualStart = priceStart.add(currentOwned.mul(priceAdd));
             var b = actualStart.sub(priceAdd.div(2));
-            var b2 = b.pow(2);
-            return b
-                .neg()
-                .add(b2.add(priceAdd.mul(resourcesAvailable).mul(2)).sqrt())
-                .div(priceAdd)
-                .floor();
+            var root = b.pow(2).add(priceAdd.mul(resourcesAvailable).mul(2)).sqrt();
+            BigDouble count;
+            if (b >= 0) {
+                var denominator = root.add(b);
+                count = denominator > 0
+                    ? resourcesAvailable.mul(2).div(denominator)
+                    : BigDouble.Zero;
+            } else {
+                count = root.sub(b).div(priceAdd);
+            }
+            return count.floor();
         }
 
         private static BigDouble sumArithmeticSeries_core(

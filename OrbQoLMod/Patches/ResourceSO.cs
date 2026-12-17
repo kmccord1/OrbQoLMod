@@ -51,9 +51,9 @@ namespace OrbQoLMod.Patches
 
                 if (!(maxQuantity > 0) || BigDouble.IsNaN(maxQuantity) || BigDouble.IsInfinity(maxQuantity))
                 {
-                    __instance.quantity = BigDouble.Zero;
-                    quantity = BigDouble.Zero;
-                    break;
+                    // Invalid thresholds should not wipe stored XP.
+                    ResourceSO_Helpers.MarkUnchanged(__instance, level, quantity);
+                    return false;
                 }
 
                 BigDouble gained = ResourceSO_Helpers.CalculateGainedLevels(
@@ -65,42 +65,101 @@ namespace OrbQoLMod.Patches
                     return false;
                 }
 
-                if (level + gained == level)
+                if (BigDouble.IsNaN(gained))
                 {
-                    // The level cannot represent this gain (for example +1 at
-                    // layer 2). Keep the XP and skip the notification work.
                     ResourceSO_Helpers.MarkUnchanged(__instance, level, quantity);
                     return false;
                 }
 
+                bool levelUnchanged = level + gained == level;
+                bool precisionCollapsed = BigDoubleMath.IsNegligible(maxQuantity, quantity)
+                    || (quantity > 0 && maxQuantity < quantity / 1e12);
+                BigDouble canonicalRemainder = maxQuantity * 0.5;
+                BigDouble extraLevels = BigDouble.Zero;
                 BigDouble remainder;
-                if (BigDoubleMath.IsNegligible(exactCost, quantity))
+                if (!(exactCost > 0))
                 {
-                    // The cost is below the representable precision of the quantity.
                     remainder = quantity;
-                    unrepresentableRemainder = true;
                 }
-                else if (exactCost >= quantity || !BigDoubleMath.CanRepresentDifference(quantity, exactCost))
+                else if (exactCost >= quantity)
                 {
-                    // Covers layer 2+ where BE subtraction collapses to the larger
-                    // operand; skip the subtraction and consume the leveled cost.
-                    remainder = BigDouble.Zero;
+                    if (precisionCollapsed || levelUnchanged)
+                    {
+                        // At these magnitudes the threshold is below the
+                        // representable precision of the XP total, or the level
+                        // cannot represent the gained increment, so leave a
+                        // stable partial-progress remainder instead of zeroing.
+                        remainder = canonicalRemainder;
+                    }
+                    else
+                    {
+                        remainder = BigDouble.Zero;
+                    }
                 }
                 else
                 {
                     remainder = quantity - exactCost;
+                    if (BigDouble.IsNaN(remainder) || remainder < 0)
+                    {
+                        remainder = precisionCollapsed || levelUnchanged
+                            ? canonicalRemainder
+                            : BigDouble.Zero;
+                    }
+                    else if ((precisionCollapsed || levelUnchanged)
+                        && (remainder >= maxQuantity || remainder == quantity))
+                    {
+                        if (remainder == quantity)
+                        {
+                            unrepresentableRemainder = true;
+                        }
+                        else
+                        {
+                            extraLevels = BigDouble.Floor(
+                                (remainder - canonicalRemainder) / maxQuantity);
+                            if (extraLevels < BigDouble.Zero)
+                            {
+                                extraLevels = BigDouble.Zero;
+                            }
+                        }
+                        remainder = canonicalRemainder;
+                    }
+                    else if (remainder == quantity)
+                    {
+                        // The subtraction collapsed below BigDouble precision;
+                        // keep the quantity rather than zeroing the XP.
+                        unrepresentableRemainder = true;
+                    }
+                    else if (remainder >= maxQuantity)
+                    {
+                        BigDouble overflowLevels = BigDouble.Floor(
+                            remainder / maxQuantity);
+                        if (overflowLevels > BigDouble.Zero)
+                        {
+                            extraLevels += overflowLevels;
+                            remainder -= overflowLevels * maxQuantity;
+                        }
+                        if (remainder >= maxQuantity)
+                        {
+                            remainder = canonicalRemainder;
+                        }
+                    }
+                }
+
+                if (levelUnchanged && remainder <= 0)
+                {
+                    remainder = canonicalRemainder;
                 }
 
                 __instance.quantity = remainder;
-                level += gained;
-                ResourceSO_Helpers.SetAppliedLevels(__instance, level);
+                level = ResourceSO_Helpers.AddAppliedLevels(__instance, gained + extraLevels);
                 __instance.ApplyLevels();
 
-                totalGained += gained;
+                totalGained += gained + extraLevels;
                 quantity = __instance.quantity;
 
                 if (unrepresentableRemainder)
                 {
+                    ResourceSO_Helpers.MarkUnchanged(__instance, level, quantity);
                     break;
                 }
             }
@@ -110,26 +169,29 @@ namespace OrbQoLMod.Patches
                 return false;
             }
 
-            List<TooltipNode> item = GainEffect.ExecuteAndRetrieve(
-                __instance.perLevelGainEffects, ScalingInfo.Default(), totalGained).Item1;
-            GlobalVariables.GetLevelSfx().Play();
-            if (__instance.levelVariable)
+            if (level > startLevel)
             {
-                EventLogManager.CreateLogPopup(TooltipNode.List(
-                [
-                    __instance.levelVariable.GetNamedDisplayNode("+" + Utils.BeautifyNumber(totalGained))
-                ]).Concat(item).ToList());
-                EventLogManager.CreateLog("Leveled", __instance.levelVariable)
-                    .SetExtra("Lv " + Utils.BeautifyNumber(startLevel) + " -> " + Utils.BeautifyNumber(level));
-            }
-            else
-            {
-                EventLogManager.CreateLogPopup(TooltipNode.List(
-                [
-                    __instance.CreateTooltipNode("+" + Utils.BeautifyNumber(totalGained), "Level")
-                ]).Concat(item).ToList());
-                EventLogManager.CreateLog("Completed", __instance)
-                    .SetExtra("Lv " + Utils.BeautifyNumber(startLevel) + " -> " + Utils.BeautifyNumber(level));
+                List<TooltipNode> item = GainEffect.ExecuteAndRetrieve(
+                    __instance.perLevelGainEffects, ScalingInfo.Default(), totalGained).Item1;
+                GlobalVariables.GetLevelSfx().Play();
+                if (__instance.levelVariable)
+                {
+                    EventLogManager.CreateLogPopup(TooltipNode.List(
+                    [
+                        __instance.levelVariable.GetNamedDisplayNode("+" + Utils.BeautifyNumber(totalGained))
+                    ]).Concat(item).ToList());
+                    EventLogManager.CreateLog("Leveled", __instance.levelVariable)
+                        .SetExtra("Lv " + Utils.BeautifyNumber(startLevel) + " -> " + Utils.BeautifyNumber(level));
+                }
+                else
+                {
+                    EventLogManager.CreateLogPopup(TooltipNode.List(
+                    [
+                        __instance.CreateTooltipNode("+" + Utils.BeautifyNumber(totalGained), "Level")
+                    ]).Concat(item).ToList());
+                    EventLogManager.CreateLog("Completed", __instance)
+                        .SetExtra("Lv " + Utils.BeautifyNumber(startLevel) + " -> " + Utils.BeautifyNumber(level));
+                }
             }
 
             return false;
@@ -225,6 +287,36 @@ namespace OrbQoLMod.Patches
                     - BigDoubleBridge.ToNew(__instance.quantity),
                 BigDouble.Zero).floor();
             __result = missing >= BigDoubleBridge.ToNew(amount).floor();
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(ResourceSO), nameof(ResourceSO.GetMaxSpends), new[] { typeof(global::BigDouble) })]
+    public static class ResourceSO_GetMaxSpends
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(
+            ResourceSO __instance, global::BigDouble amount, ref global::BigDouble __result)
+        {
+            if (!__instance.bandwidthResource)
+            {
+                return true;
+            }
+
+            BigDouble missing = BigDouble.Max(
+                BigDoubleBridge.ToNew(__instance.maxQuantity.GetValue())
+                    - BigDoubleBridge.ToNew(__instance.quantity),
+                BigDouble.Zero);
+            BigDouble spend = BigDouble.Round(
+                BigDoubleBridge.ToNew(__instance.GetTrueSpend(amount)));
+            if (!(spend > 0))
+            {
+                __result = BigDoubleBridge.ToOld(BigDouble.PositiveInfinity);
+                return false;
+            }
+
+            __result = BigDoubleBridge.ToOld(
+                BigDouble.Floor(BigDouble.Round(missing) / spend));
             return false;
         }
     }
@@ -604,6 +696,7 @@ namespace OrbQoLMod.Patches
         private sealed class AppliedLevelsBox
         {
             public BigDouble Value;
+            public BigDouble Offset;
         }
 
         private sealed class UnchangedLevelBox
@@ -639,15 +732,56 @@ namespace OrbQoLMod.Patches
             {
                 value = BigDouble.Zero;
             }
-            else if (BigDouble.IsInfinity(value))
-            {
-                value = value > 0 ? BigDouble.MaxValue : BigDouble.MinValue;
-            }
 
             AppliedLevelsBox box = AppliedLevels.GetValue(resource, static _ => new AppliedLevelsBox());
             box.Value = value;
+            box.Offset = BigDouble.Zero;
             resource.appliedLevels = value.ToLong();
             UnchangedLevels.Remove(resource);
+        }
+
+        public static BigDouble AddAppliedLevels(ResourceSO resource, BigDouble gained)
+        {
+            if (resource == null)
+            {
+                return BigDouble.Zero;
+            }
+
+            AppliedLevelsBox box = AppliedLevels.GetValue(
+                resource, static r => new AppliedLevelsBox { Value = r.appliedLevels });
+            if (!(gained > 0))
+            {
+                return box.Value;
+            }
+
+            BigDouble before = box.Value;
+            BigDouble pending = box.Offset + gained;
+            BigDouble combined = before + pending;
+            if (combined > before)
+            {
+                BigDouble roundedDelta = combined - before;
+                box.Value = combined;
+                BigDouble residual = pending - roundedDelta;
+                box.Offset = residual > 0 ? residual : BigDouble.Zero;
+            }
+            else
+            {
+                box.Offset = pending;
+            }
+            resource.appliedLevels = box.Value.ToLong();
+            UnchangedLevels.Remove(resource);
+            return box.Value;
+        }
+
+        public static BigDouble GetAppliedLevelOffset(ResourceSO resource)
+        {
+            if (resource == null)
+            {
+                return BigDouble.Zero;
+            }
+            AppliedLevelsBox box = AppliedLevels.GetValue(
+                resource, static r => new AppliedLevelsBox { Value = r.appliedLevels });
+            return box.Offset;
         }
 
         public static bool ShouldSkipUnchanged(ResourceSO resource, BigDouble level, BigDouble quantity)
@@ -730,14 +864,76 @@ namespace OrbQoLMod.Patches
             }
 
             ScalingModel.BucketResult result = model.FindAffordable(
-                currentLevel, quantity, BigDouble.MaxValue);
-            if (result.Count <= 0)
+                currentLevel, quantity);
+            BigDouble count = result.Count;
+            if (!(count > 0))
+            {
+                return BigDouble.Zero;
+            }
+            count = BigDouble.Floor(count);
+            if (!(count > 0))
             {
                 return BigDouble.Zero;
             }
 
-            exactCost = result.Cost;
-            return result.Count;
+            BigDouble cost = model.CumulativeCost(currentLevel, count);
+            for (int i = 0; i < 8 && count > 0
+                && (BigDouble.IsNaN(cost) || cost > quantity); i++)
+            {
+                BigDouble excess = cost - quantity;
+                BigDouble nextCost = model.RawCostAt(currentLevel + count);
+                if (BigDouble.IsNaN(nextCost) || !(nextCost > 0))
+                {
+                    nextCost = model.RawCostAt(currentLevel);
+                }
+                BigDouble step = nextCost > 0 && !BigDouble.IsNaN(nextCost)
+                    ? (excess / nextCost).floor() + BigDouble.One
+                    : BigDouble.One;
+                if (!(step > 0) || BigDouble.IsNaN(step))
+                {
+                    step = BigDouble.One;
+                }
+                if (step > count)
+                {
+                    step = count;
+                }
+                BigDouble previous = count - step;
+                if (!(previous < count))
+                {
+                    previous = count - BigDouble.One;
+                }
+                if (previous <= 0)
+                {
+                    previous = BigDouble.Zero;
+                }
+                count = previous;
+                cost = count > 0
+                    ? model.CumulativeCost(currentLevel, count)
+                    : BigDouble.Zero;
+            }
+            if (!(count > 0) || BigDouble.IsNaN(cost) || cost < 0 || cost > quantity)
+            {
+                return BigDouble.Zero;
+            }
+
+            for (int i = 0; i < 4; i++)
+            {
+                BigDouble next = count + BigDouble.One;
+                if (!(next > count))
+                {
+                    break;
+                }
+                BigDouble nextCost = model.CumulativeCost(currentLevel, next);
+                if (BigDouble.IsNaN(nextCost) || nextCost > quantity)
+                {
+                    break;
+                }
+                count = next;
+                cost = nextCost;
+            }
+
+            exactCost = cost;
+            return count;
         }
 
         private static string Describe(ResourceSO resource)

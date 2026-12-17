@@ -2,7 +2,7 @@
 
 This is a BepInEx 5 plugin for **Orb of Creation**. It uses **HarmonyX** (the Harmony 2.2-compatible fork shipped with BepInEx 5) to patch the game at runtime.
 
-- Game install is hardcoded in `OrbQoLMod.csproj`:
+- Game install is hardcoded in `OrbQoLMod/OrbQoLMod.csproj`:
   `C:\Program Files (x86)\Steam\steamapps\common\Orb of Creation`
 - Build with `dotnet build OrbQoLMod/OrbQoLMod.csproj`.
 - The build copies `OrbQoLMod.dll` into `BepInEx/plugins`.
@@ -10,8 +10,8 @@ This is a BepInEx 5 plugin for **Orb of Creation**. It uses **HarmonyX** (the Ha
 
 ## Working rules (read first)
 
-- **Never estimate how long a task will take, and never rush work to "finish up".** Task size is usually overestimated; implement and verify the complete change instead of cutting corners.
-- **BigDouble work must be O(1).** Patches that handle BigDouble values must not loop, recurse, or iterate over any value-derived range, including magnitude, layer (layers can be as large as `1e308`), level, or quantity. Otherwise they become unusable at extreme values. Tie-break priority is accuracy first, performance second, while keeping implementations O(1) wherever possible.
+- **BigDouble work must be O(1).** Patches that handle BigDouble values must not loop, recurse, or iterate over any value-derived range, including magnitude, layer (layers can be as large as `1e308`), level, or quantity. Otherwise they become unusable at extreme values. Tie-break priority is accuracy first, performance second, while keeping implementations O(1) wherever possible. **This mostly applies to ANY work done in this mod, prioritize one-shot O(1), over a lazy low-effort binary search.**
+- **BreakEternity's BigDouble math can be unrepresentable at layers >0 and <0.** Operations such as adding, subtracting, multiplying, dividing can mean absolutely nothing againt extremely large values such as ee10 or greater. Make sure BigDouble work does not break on larger layers and works in the full layers 0 - 1.79e308 range, including tiny layers like -1 and lower.
 - **Do not introduce new save fields for BE sidecars** (for example `____BD` or `____BIG` fields). Keep the existing save schema; serialize sidecar values through existing fields/compatible JSON values, never by adding new persistent members to game save data types.
 - **If a large task gets stuck after many changes, do NOT revert or undo it yourself.** Report the blocking issue and ask for help. Leave undoing large changes to the user.
 

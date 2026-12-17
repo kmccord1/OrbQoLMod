@@ -77,29 +77,52 @@ namespace OrbQoLMod.Patches
                     LevelableBulk_Helpers.WithCount(text, bulk);
             }
 
-            if (__instance.developButton != null
-                && SettingsManager.IsResearchQueueMode())
+            if (__instance.developButton != null)
             {
-                bool bulkOn = LevelableBulk_Helpers.UsesBulk;
-                BigDouble bulk = bulkOn
-                    ? GetCached(__instance.item).Queue
-                    : BigDouble.One;
-                if (bulkOn)
+                if (SettingsManager.IsResearchQueueMode())
                 {
-                    GetCached(__instance.item).WasBulk = true;
-                    __instance.developButton.SetCost(
-                        GetCached(__instance.item).Queue > 0
-                            ? GetCached(__instance.item).Cost
-                            : __instance.item.GetDevelopmentCost());
+                    BulkCache cache = GetCached(__instance.item);
+                    bool bulkOn = LevelableBulk_Helpers.UsesBulk;
+                    BigDouble bulk = bulkOn ? cache.Queue : BigDouble.One;
+                    if (bulkOn)
+                    {
+                        cache.WasBulk = true;
+                        __instance.developButton.SetCost(
+                            cache.Queue > 0
+                                ? cache.Cost
+                                : __instance.item.GetDevelopmentCost());
+                    }
+                    else if (cache.WasBulk)
+                    {
+                        cache.WasBulk = false;
+                        __instance.developButton.SetCost(__instance.item.GetDevelopmentCost());
+                    }
+                    string name = LocalizationManager.GetString("ResearchDevelop", "QueueDevelop");
+                    __instance.developButton.SetName(
+                        LevelableBulk_Helpers.WithCount(name, bulk));
+                    __instance.developButton.SetDisabled(!(cache.Queue > 0));
                 }
-                else if (GetCached(__instance.item).WasBulk)
+                else
                 {
-                    GetCached(__instance.item).WasBulk = false;
-                    __instance.developButton.SetCost(__instance.item.GetDevelopmentCost());
+                    __instance.developButton.SetDisabled(false);
                 }
-                string name = LocalizationManager.GetString("ResearchDevelop", "QueueDevelop");
-                __instance.developButton.SetName(
-                    LevelableBulk_Helpers.WithCount(name, bulk));
+            }
+        }
+
+        internal static bool ShouldGrayOutQueueButton(ResearchSO research)
+        {
+            if (research == null)
+            {
+                return true;
+            }
+            return !(GetCached(research).Queue > 0);
+        }
+
+        internal static void ResetCache(ResearchSO research)
+        {
+            if (research != null)
+            {
+                BulkCaches.Remove(research);
             }
         }
 
@@ -113,7 +136,8 @@ namespace OrbQoLMod.Patches
             if (cache.Selection != selection
                 || cache.Level != level
                 || cache.Queued != queued
-                || now >= cache.NextUpdate)
+                || now >= cache.NextUpdate
+                || (cache.Queue > 0 && (cache.Cost == null || !cache.Cost.HasEnough())))
             {
                 cache.Bonus = ResearchSO_Helpers.GetPlannedBonusCount(research);
                 cache.Queue = ResearchSO_Helpers.GetPlannedQueueCount(research);

@@ -373,8 +373,17 @@ namespace OrbQoLMod.Patches
             };
             return false;
         }
-    }}
-
-
-
-
+    }    [HarmonyPatch(typeof(EquipmentTypeSO), nameof(EquipmentTypeSO.GetBonusUsage))]
+    internal static class EquipmentTypeSO_GetBonusUsage
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(
+            EquipmentTypeSO __instance, ref ValueModifier __result)
+        {
+            __result = __instance.usagePerLevel.MultiplyScalar(
+                BigDoubleBridge.ToOld(
+                    EquipmentTypeSO_LevelHelpers.GetTotalLevel(__instance)));
+            return false;
+        }
+    }
+}

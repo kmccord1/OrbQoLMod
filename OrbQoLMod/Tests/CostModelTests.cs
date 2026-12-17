@@ -8,6 +8,8 @@ using OrbQoLMod.CostModels;
 using OrbQoLMod.Patches;
 using UnityEngine;
 
+using OrbQoLMod.Helpers;
+
 namespace OrbQoLMod.Tests
 {
     using BigDouble = BreakEternity.BigDouble;
@@ -21,7 +23,6 @@ namespace OrbQoLMod.Tests
             public ScalingModel Model;
             public Func<BigDouble, BigDouble> VanillaCost;
             public BigDouble StartLevel;
-            public BigDouble MaxCount;
             public bool IsResource;
             public ExperienceContainer Container;
             public BigDouble LargeDelta;
@@ -76,7 +77,7 @@ namespace OrbQoLMod.Tests
             RunConceptTests(output);
             totalWatch.Stop();
             output.AppendLine($"totalMs={totalWatch.Elapsed.TotalMilliseconds:F1}");
-            UnityEngine.Debug.Log("[CostModelTests]\n" + output);
+            ModLogger.Info("[CostModelTests]\n" + output);
         }
 
         private static void CollectResourceCases(List<Case> cases)
@@ -106,7 +107,9 @@ namespace OrbQoLMod.Tests
                 BigDouble baseValue = hasMods
                     ? ScalingModel.GetResourceBaseWithoutLevelMods(resource, list)
                     : resource.maxQuantity.GetValue();
-                ValueModifierList costList = hasMods ? list : null;
+                ValueModifierList costList = hasMods
+                    ? ScalingModel.GetEffectiveLevelListForTests(resource, list)
+                    : null;
                 BigDouble start = ResourceSO_Helpers.GetAppliedLevels(resource);
 
                 cases.Add(new Case
@@ -118,7 +121,6 @@ namespace OrbQoLMod.Tests
                         ? BigDoubleBridge.ToNew(costList.MultiplyScalar(level).Adjust(baseValue))
                         : resource.maxQuantity.GetValue(),
                     StartLevel = start,
-                    MaxCount = 100_000,
                     IsResource = true
                 });
             }
@@ -128,42 +130,42 @@ namespace OrbQoLMod.Tests
         {
             foreach (AdvancementSO advancement in Resources.FindObjectsOfTypeAll<AdvancementSO>().Distinct())
             {
-                AddContainerCase(cases, advancement.xpContainer, $"AdvancementSO '{advancement.GetName()}'", int.MaxValue);
+                AddContainerCase(cases, advancement.xpContainer, $"AdvancementSO '{advancement.GetName()}'");
             }
 
             foreach (SpellTypeSO spellType in Resources.FindObjectsOfTypeAll<SpellTypeSO>().Distinct())
             {
-                AddContainerCase(cases, spellType.typeXpContainer, $"SpellTypeSO '{spellType.GetName()}'", int.MaxValue);
+                AddContainerCase(cases, spellType.typeXpContainer, $"SpellTypeSO '{spellType.GetName()}'");
             }
 
             foreach (AlchemyRecipeSO recipe in Resources.FindObjectsOfTypeAll<AlchemyRecipeSO>().Distinct())
             {
-                AddContainerCase(cases, recipe.experienceContainer, $"AlchemyRecipeSO '{recipe.GetName()}'", int.MaxValue);
+                AddContainerCase(cases, recipe.experienceContainer, $"AlchemyRecipeSO '{recipe.GetName()}'");
             }
 
             foreach (EquipmentSO equipment in Resources.FindObjectsOfTypeAll<EquipmentSO>().Distinct())
             {
-                AddContainerCase(cases, equipment.experienceContainer, $"EquipmentSO '{equipment.GetName()}'", int.MaxValue);
+                AddContainerCase(cases, equipment.experienceContainer, $"EquipmentSO '{equipment.GetName()}'");
             }
 
             foreach (HarvestElementSO harvest in Resources.FindObjectsOfTypeAll<HarvestElementSO>().Distinct())
             {
-                AddContainerCase(cases, harvest.experienceContainer, $"HarvestElementSO '{harvest.GetName()}'", int.MaxValue);
+                AddContainerCase(cases, harvest.experienceContainer, $"HarvestElementSO '{harvest.GetName()}'");
             }
 
             foreach (PlotNodeSO plot in Resources.FindObjectsOfTypeAll<PlotNodeSO>().Distinct())
             {
-                AddContainerCase(cases, plot.experienceContainer, $"PlotNodeSO '{plot.GetName()}'", int.MaxValue);
+                AddContainerCase(cases, plot.experienceContainer, $"PlotNodeSO '{plot.GetName()}'");
             }
 
             foreach (SpellRecipeSO spell in Resources.FindObjectsOfTypeAll<SpellRecipeSO>().Distinct())
             {
-                AddContainerCase(cases, spell.masteryXpContainer, $"SpellRecipeSO '{spell.GetName()}'", int.MaxValue);
+                AddContainerCase(cases, spell.masteryXpContainer, $"SpellRecipeSO '{spell.GetName()}'");
             }
 
             foreach (TimeRuneSO rune in Resources.FindObjectsOfTypeAll<TimeRuneSO>().Distinct())
             {
-                AddContainerCase(cases, rune.xpContainer, $"TimeRuneSO '{rune.GetName()}'", int.MaxValue);
+                AddContainerCase(cases, rune.xpContainer, $"TimeRuneSO '{rune.GetName()}'");
             }
         }
 
@@ -177,7 +179,6 @@ namespace OrbQoLMod.Tests
                 Model = constant,
                 VanillaCost = _ => 100,
                 StartLevel = 0,
-                MaxCount = 100_000,
                 IsResource = true
             });
 
@@ -199,7 +200,6 @@ namespace OrbQoLMod.Tests
                     Model = castingModel,
                     VanillaCost = level => BigDoubleBridge.ToNew(castingList.MultiplyScalar(level).Adjust(1500)),
                     StartLevel = 0,
-                    MaxCount = 100_000,
                     IsResource = true
                 });
             }
@@ -220,7 +220,6 @@ namespace OrbQoLMod.Tests
                     Model = rawModel,
                     VanillaCost = level => BigDoubleBridge.ToNew(rawList.MultiplyScalar(level).Adjust(40)),
                     StartLevel = 0,
-                    MaxCount = 100_000,
                     IsResource = true
                 });
             }
@@ -237,7 +236,7 @@ namespace OrbQoLMod.Tests
         }
 
         private static void AddContainerCase(
-            List<Case> cases, ExperienceContainer container, string context, int maxCount)
+            List<Case> cases, ExperienceContainer container, string context)
         {
             if (container == null)
             {
@@ -258,7 +257,6 @@ namespace OrbQoLMod.Tests
                 Model = model,
                 VanillaCost = level => VanillaContainerCost(container, level),
                 StartLevel = start,
-                MaxCount = maxCount,
                 IsResource = false,
                 Container = container
             });
@@ -734,7 +732,7 @@ namespace OrbQoLMod.Tests
                 if (tinyModel != null)
                 {
                     ScalingModel.BucketResult directResult = tinyModel.FindAffordable(
-                        2_147_483_647, hugeXp, hugeXp);
+                        2_147_483_647, hugeXp);
                     output.AppendLine(
                         $"  tiny model={tinyModel.Name} costAtStart={tinyModel.CostAt(2_147_483_647)} " +
                         $"directCount={directResult.Count} directCost={directResult.Cost} " +
@@ -789,9 +787,9 @@ namespace OrbQoLMod.Tests
                         Stopwatch layerWatch = Stopwatch.StartNew();
                         BigDouble cost = testCase.Model.CostAt(value);
                         ScalingModel.BucketResult fromZero = testCase.Model.FindAffordable(
-                            BigDouble.Zero, value, value);
+                            BigDouble.Zero, value);
                         ScalingModel.BucketResult fromLayer4 = testCase.Model.FindAffordable(
-                            values[0], values[1], values[1]);
+                            values[0], values[1]);
                         BigDouble selfDiff = BigDouble.Zero;
                         BigDouble logCum = testCase.Model.Log10CumulativeForTests(
                             BigDouble.Zero, value);
@@ -801,7 +799,7 @@ namespace OrbQoLMod.Tests
                             if (!BigDouble.IsInfinity(available))
                             {
                                 ScalingModel.BucketResult self = testCase.Model.FindAffordable(
-                                    BigDouble.Zero, available, available);
+                                    BigDouble.Zero, available);
                                 if (self.Count > 0)
                                 {
                                     selfDiff = BigDouble.Abs(
@@ -854,7 +852,7 @@ namespace OrbQoLMod.Tests
 
                 Stopwatch modelWatch = Stopwatch.StartNew();
                 ScalingModel.BucketResult result = testCase.Model.FindAffordable(
-                    testCase.StartLevel, xp, testCase.MaxCount);
+                    testCase.StartLevel, xp);
                 modelWatch.Stop();
 
                 Stopwatch vanillaWatch = Stopwatch.StartNew();
@@ -978,7 +976,7 @@ namespace OrbQoLMod.Tests
                     {
                         BigDouble expected = grant / BigDoubleBridge.ToNew(container.cachedRequiredXp);
                         BigDouble diagnosticEstimate = diagnosticModel.EstimateForTests(
-                            diagnosticStart, grant, grant);
+                            diagnosticStart, grant);
                         BigDouble diagnosticFirst = diagnosticModel.CostAt(diagnosticStart);
                         BigDouble diagnosticMarginal = grant / diagnosticFirst;
                         BigDouble diagnosticAdjusted = diagnosticMarginal < diagnosticEstimate
@@ -990,7 +988,7 @@ namespace OrbQoLMod.Tests
                         BigDouble diagnosticCostAtDouble =
                             diagnosticModel.CumulativeCost(diagnosticStart, diagnosticAdjusted * 2);
                         ScalingModel.BucketResult diagnosticResult = diagnosticModel.FindAffordable(
-                            diagnosticStart, grant, grant);
+                            diagnosticStart, grant);
                         output.AppendLine(
                             $" tinyEstimate start={diagnosticStart} estimate={diagnosticEstimate} " +
                             $"first={diagnosticFirst} marginal={diagnosticMarginal} " +
@@ -1133,7 +1131,7 @@ namespace OrbQoLMod.Tests
                     }
 
                     ScalingModel.BucketResult result = testCase.Model.FindAffordable(
-                        start, total, testCase.MaxCount);
+                        start, total);
                     if (result.Count != count)
                     {
                         failures.Add(
@@ -1165,7 +1163,7 @@ namespace OrbQoLMod.Tests
             }
 
             ScalingModel.BucketResult largeResult = testCase.Model.FindAffordable(
-                testCase.StartLevel, largeTotal, testCase.MaxCount);
+                testCase.StartLevel, largeTotal);
             testCase.LargeDelta = largeResult.Count - largeCount;
             if (BigDouble.Abs(testCase.LargeDelta) > 16)
             {
@@ -1219,7 +1217,7 @@ namespace OrbQoLMod.Tests
                     }
 
                     ScalingModel.BucketResult highResult = testCase.Model.FindAffordable(
-                        highStart, highTotal, testCase.MaxCount);
+                        highStart, highTotal);
                     if (highResult.Count != count)
                     {
                         failures.Add(
@@ -1240,7 +1238,6 @@ namespace OrbQoLMod.Tests
 
             foreach (BigDouble count in counts)
             {
-                BigDouble max = count * 2;
                 BigDouble cost = testCase.Model.CumulativeCost(start, count);
                 if (BigDouble.IsNaN(cost) || cost < 0)
                 {
@@ -1253,7 +1250,7 @@ namespace OrbQoLMod.Tests
                     continue;
                 }
 
-                ScalingModel.BucketResult result = testCase.Model.FindAffordable(start, cost, max);
+                ScalingModel.BucketResult result = testCase.Model.FindAffordable(start, cost);
                 if (result.Count < count * 0.999999)
                 {
                     failures.Add($"big self n={count} got={result.Count} cost={cost}");
@@ -1292,7 +1289,7 @@ namespace OrbQoLMod.Tests
 
             for (int i = 0; i < 4; i++)
             {
-                testCase.Model.FindAffordable(testCase.StartLevel, xp, testCase.MaxCount);
+                testCase.Model.FindAffordable(testCase.StartLevel, xp);
             }
 
             const int modelIterations = 10;
@@ -1301,7 +1298,7 @@ namespace OrbQoLMod.Tests
             for (int i = 0; i < modelIterations; i++)
             {
                 modelResult = testCase.Model.FindAffordable(
-                    testCase.StartLevel, xp, testCase.MaxCount);
+                    testCase.StartLevel, xp);
             }
             modelWatch.Stop();
 

@@ -38,10 +38,6 @@ namespace OrbQoLMod.Patches
             {
                 value = BigDouble.Zero;
             }
-            else if (BigDouble.IsInfinity(value))
-            {
-                value = value > 0 ? BigDouble.MaxValue : BigDouble.MinValue;
-            }
 
             LevelBox box = Levels.GetValue(recipe, static _ => new LevelBox());
             box.Value = value;

@@ -28,10 +28,17 @@ namespace OrbQoLMod.Patches
             int freeSlots = instance?.GetRemainingFreeUsageSlots() ?? alchemyRecipe.GetFreeUsageSlots();
             int maxSlots = instance?.GetRemainingMaxUsageSlots() ?? alchemyRecipe.GetMaxUsageSlots();
             ResourceCostList usageCost = alchemyRecipe.GetUsageCost();
-            BigDouble affordable = usageCost.IsEmpty()
-                ? BigDouble.MaxValue
-                : BigDoubleBridge.ToNew(usageCost.MaximumCostTimes()) + freeSlots;
-            int maxAffordable = Math.Max(0, Math.Min(maxSlots, affordable.ToInt()));
+            int maxAffordable;
+            if (usageCost.IsEmpty())
+            {
+                maxAffordable = Math.Max(0, maxSlots);
+            }
+            else
+            {
+                BigDouble affordable =
+                    BigDoubleBridge.ToNew(usageCost.MaximumCostTimes()) + freeSlots;
+                maxAffordable = Math.Max(0, Math.Min(maxSlots, affordable.ToInt()));
+            }
             int count = MultiBuy_Helpers.Resolve(maxAffordable);
 
             if (count > 0)

@@ -14,23 +14,29 @@ namespace OrbQoLMod.Patches
         {
             long start = Stopwatch.GetTimestamp();
             int selection = MultiBuy_Helpers.Selection;
-            int count = 0;
+            BigDouble count = BigDouble.Zero;
             if ((bool)__instance.actionListVariable)
             {
-                int byCost = instance.GetMaximumRemInstances();
-                int byLevel = instance.GetMaximumInstances() - instance.quantity;
-                int maxAffordable = Math.Max(0, Math.Min(byCost, byLevel));
+                PlotNodeActionInstance target =
+                    __instance.actionListVariable.FindInstance(instance) ?? instance;
+                BigDouble current = PlotNodeActionInstance_Helpers.GetQuantity(target);
+                BigDouble byCost = PlotNodeActionInstance_Helpers.GetMaximumRemInstancesBig(target);
+                BigDouble byLevel = BigDouble.Max(
+                    target.GetMaximumInstances() - current, BigDouble.Zero);
+                BigDouble maxAffordable = BigDouble.Min(byCost, byLevel);
                 count = MultiBuy_Helpers.Resolve(maxAffordable);
-                if (instance.quantity < instance.GetMaximumInstances() && count > 0)
+                if (current < target.GetMaximumInstances() && count > 0)
                 {
-                    __instance.actionListVariable.AddInstance(instance, count);
+                    PlotNodeActionInstance_Helpers.AddInstance(
+                        __instance.actionListVariable, instance, count);
                     instance.GetAction().GetEquipSound().Play();
                     if (!MultiBuyTestLog.Enabled)
                     {
                         ((UIPlotNodeAction)__instance.GetRenderedItem(instance))?.Flash();
                     }
                 }
-                MultiBuy_Helpers.Record("PlotNodeAction.OnActionClick", selection, count, start);
+                MultiBuy_Helpers.Record(
+                    "PlotNodeAction.OnActionClick", selection, count.ToInt(), start);
                 return false;
             }
 
@@ -54,16 +60,21 @@ namespace OrbQoLMod.Patches
             }
             else
             {
-                int maxRemovable = Math.Max(0, instance.quantity - instance.GetMinimumInstances());
-                count = MultiBuy_Helpers.Resolve(maxRemovable);
+                BigDouble removable = BigDouble.Max(
+                    PlotNodeActionInstance_Helpers.GetQuantity(instance)
+                        - instance.GetMinimumInstances(),
+                    BigDouble.Zero);
+                count = MultiBuy_Helpers.Resolve(removable);
                 if (count > 0)
                 {
-                    __instance.listVariable.RemoveInstance(instance, count);
+                    PlotNodeActionInstance_Helpers.RemoveInstance(
+                        __instance.listVariable, instance, count);
                     GlobalVariables.GetCloseSfx().Play();
                 }
             }
 
-            MultiBuy_Helpers.Record("PlotNodeAction.OnActionClick", selection, count, start);
+            MultiBuy_Helpers.Record(
+                "PlotNodeAction.OnActionClick", selection, count.ToInt(), start);
             return false;
         }
     }

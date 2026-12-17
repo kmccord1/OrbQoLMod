@@ -1,4 +1,4 @@
-﻿using System.Collections.Generic;
+using System.Collections.Generic;
 using HarmonyLib;
 
 namespace OrbQoLMod.Patches
@@ -135,4 +135,54 @@ namespace OrbQoLMod.Patches
         }
     }
 
+
+    [HarmonyPatch(typeof(UpgradeableObject), nameof(UpgradeableObject.GetModifierDisplayNode))]
+    internal static class UpgradeableObject_GetModifierDisplayNode
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(
+            UpgradeableObject __instance,
+            UpgradeableObject.ModifierReference modifierReference,
+            ref TooltipNode __result)
+        {
+            UpgradeableObject.ModifierAccessor accessor = __instance.GetUpgradeModAccessor(modifierReference);
+            UpgradeableObject.ModifierPropertyRef propertyRef = __instance.GetPropertyRef(modifierReference);
+            ModifierRecord record = accessor.GetModifierRecord();
+            bool isScaled = false;
+            BigDouble value;
+            if (record is ValueModifierRecord valueRecord)
+            {
+                value = BigDoubleBridge.ToNew(valueRecord.AsBigDouble());
+            }
+            else
+            {
+                value = BigDoubleBridge.ToNew(record.Adjust(100));
+                isScaled = true;
+            }
+
+            string item;
+            if (propertyRef.IsMod() || isScaled)
+            {
+                BigDouble multiplier = value / 100.0;
+                if (multiplier > 0 && multiplier < 1)
+                {
+                    item = "/" + Utils.BeautifyNumber(BigDoubleBridge.ToOld(
+                        BigDouble.One / multiplier));
+                }
+                else
+                {
+                    item = "x" + Utils.BeautifyNumber(BigDoubleBridge.ToOld(multiplier));
+                }
+            }
+            else
+            {
+                item = Utils.BeautifyNumber(BigDoubleBridge.ToOld(value));
+            }
+
+            __result = TooltipNode.ListNode(
+                (propertyRef.modTerm + ":", GlobalVariables.GetWarningColor()),
+                (item, GlobalVariables.GetEmphasisColor()));
+            return false;
+        }
+    }
 }

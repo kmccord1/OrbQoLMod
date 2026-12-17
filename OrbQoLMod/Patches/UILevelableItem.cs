@@ -5,6 +5,50 @@ namespace OrbQoLMod.Patches
 {
     using BigDouble = BreakEternity.BigDouble;
 
+    internal static class UILevelableItem_LevelHelpers
+    {
+        public static BigDouble GetLevel(ILevelable item)
+        {
+            switch (item)
+            {
+                case GlyphSO glyph:
+                    return GlyphSO_LevelHelpers.GetTotalLevel(glyph);
+                case EquipmentTypeSO equipmentType:
+                    return EquipmentTypeSO_LevelHelpers.GetTotalLevel(equipmentType);
+                case ResourceTypeSO resourceType:
+                    return ResourceTypeSO_LevelHelpers.GetTotalLevel(resourceType);
+                case TimeRuneSO timeRune:
+                    return TimeRuneSO_LevelHelpers.GetRuneLevel(timeRune);
+                case SpellTypeSO spellType:
+                    return SpellTypeSO_LevelHelpers.GetTypeLevel(spellType);
+                case SpellRecipeSO spellRecipe:
+                    return SpellRecipeSO_LevelHelpers.GetMasteryLevel(spellRecipe);
+                case ResearchSO research:
+                    return ResearchSO_LevelHelpers.GetLevel(research);
+                default:
+                    return item == null ? BigDouble.Zero : item.GetLevel();
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(UILevelableItem), nameof(UILevelableItem.PostSetup))]
+    internal static class UILevelableItem_PostSetup
+    {
+        [HarmonyPostfix]
+        private static void Postfix(UILevelableItem __instance)
+        {
+            if (__instance == null || __instance.item == null)
+            {
+                return;
+            }
+
+            ILevelable item = __instance.item;
+            __instance.levelObserver = new ObservingCache(
+                new ObservingProperty<BigDouble>(
+                    () => UILevelableItem_LevelHelpers.GetLevel(item)));
+        }
+    }
+
     [HarmonyPatch(typeof(UILevelableItem), nameof(UILevelableItem.RenderContent))]
     internal static class UILevelableItem_RenderContent
     {

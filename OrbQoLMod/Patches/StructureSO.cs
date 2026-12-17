@@ -1,4 +1,4 @@
-using System;
+﻿using System;
 using System.Collections.Generic;
 using System.Runtime.CompilerServices;
 using Newtonsoft.Json.Linq;
@@ -376,7 +376,7 @@ namespace OrbQoLMod.Patches
             {
                 return BigDouble.Zero;
             }
-            return BigDouble.IsInfinity(value) ? (value > 0 ? BigDouble.MaxValue : BigDouble.MinValue) : value;
+            return value;
         }
     }
 
@@ -454,6 +454,12 @@ namespace OrbQoLMod.Patches
             public BigDouble MaxBaseToResource;
             public Dictionary<BigDouble, BigDouble> PassiveByRank = new Dictionary<BigDouble, BigDouble>();
             public Dictionary<BigDouble, BigDouble> ScalingByRank = new Dictionary<BigDouble, BigDouble>();
+            public bool HasClosedRankCostForm;
+            public BigDouble PassiveBase;
+            public BigDouble PassiveRankFactor;
+            public BigDouble ScalingBase;
+            public BigDouble ScalingRankLinear;
+            public BigDouble ScalingRankFactor;
         }
 
         private static RankContext CreateRankContext(StructureSO structure)
@@ -462,7 +468,7 @@ namespace OrbQoLMod.Patches
             ValueModifier quantityModifier = structure.costPerQuantity.GetModifier();
             ValueModifierList scalingPerRank = GlobalValues.instance.structureCostScalingPerRank;
             ResourceCostList baseCost = structure.baseCost.AdjustAsAttribute();
-            return new RankContext
+            RankContext context = new RankContext
             {
                 Structure = structure,
                 CurrentLevel = StructureSO_LevelHelpers.GetQuantity(structure)
@@ -479,6 +485,119 @@ namespace OrbQoLMod.Patches
                     && scalingPerRank.ComputeModifiers()
                         .Any(modifier => !modifier.IsEmpty())
             };
+            BuildClosedRankCostForm(context);
+            return context;
+        }
+
+        private static void BuildClosedRankCostForm(RankContext context)
+        {
+            try
+            {
+                StructureSO structure = context.Structure;
+                ValueModifierRecord passiveCopy = new ValueModifierRecord(
+                    structure.passiveCostMod.baseValue);
+                passiveCopy.Add(structure.passiveCostMod);
+                passiveCopy.Remove(GlobalValues.instance.structureCostModPerRank);
+                BigDouble passiveBase = BigDoubleBridge.ToNew(passiveCopy.GetValue());
+
+                ValueModifierRecord scalingCopy = new ValueModifierRecord(
+                    structure.costScalingMod.baseValue);
+                scalingCopy.Add(structure.costScalingMod);
+                scalingCopy.Remove(GlobalValues.instance.structureCostScalingPerRank);
+                BigDouble scalingBase = BigDoubleBridge.ToNew(scalingCopy.GetValue());
+
+                BigDouble passiveRankFactor = BigDouble.One;
+                ValueModifier costRank = StructureSO_LevelHelpers.CalculateCostModRank(
+                    structure, BigDouble.One);
+                if (!costRank.IsEmpty())
+                {
+                    if (costRank.type != ValueModifier.ValueModifierType.MultiStacking)
+                    {
+                        return;
+                    }
+                    passiveRankFactor = BigDoubleBridge.ToNew(costRank.adjustReal);
+                }
+                if (!(passiveRankFactor > 0))
+                {
+                    return;
+                }
+
+                BigDouble scalingRankLinear = BigDouble.Zero;
+                BigDouble scalingRankFactor = BigDouble.One;
+                int linearCount = 0;
+                ValueModifierList scalingRankOne =
+                    StructureSO_LevelHelpers.CalculateCostScalingModRank(
+                        structure, BigDouble.One);
+                if (scalingRankOne != null)
+                {
+                    foreach (ValueModifier modifier in scalingRankOne.ComputeModifiers())
+                    {
+                        if ((object)modifier == null || modifier.IsEmpty())
+                        {
+                            continue;
+                        }
+                        BigDouble adjust = BigDoubleBridge.ToNew(modifier.adjustReal);
+                        switch (modifier.type)
+                        {
+                            case ValueModifier.ValueModifierType.MultiDiminishing:
+                                linearCount++;
+                                scalingRankLinear += adjust;
+                                break;
+                            case ValueModifier.ValueModifierType.MultiStacking:
+                                scalingRankFactor *= adjust;
+                                break;
+                            default:
+                                return;
+                        }
+                    }
+                }
+                if (linearCount > 1 || !(scalingRankFactor > 0))
+                {
+                    return;
+                }
+
+                context.PassiveBase = passiveBase;
+                context.PassiveRankFactor = passiveRankFactor;
+                context.ScalingBase = scalingBase;
+                context.ScalingRankLinear = scalingRankLinear;
+                context.ScalingRankFactor = scalingRankFactor;
+                context.HasClosedRankCostForm = true;
+            }
+            catch
+            {
+                context.HasClosedRankCostForm = false;
+            }
+        }
+
+        private static BigDouble GetScalingValueAtRank(
+            RankContext context, BigDouble ranks)
+        {
+            if (!(ranks > 0))
+            {
+                ranks = BigDouble.Zero;
+            }
+            BigDouble value = context.ScalingBase
+                * (BigDouble.One + context.ScalingRankLinear * ranks);
+            if (context.ScalingRankFactor != BigDouble.One)
+            {
+                value *= BigDouble.Pow(context.ScalingRankFactor, ranks);
+            }
+            return value;
+        }
+
+        private static BigDouble GetPassiveValueAtRank(
+            RankContext context, BigDouble ranks)
+        {
+            if (!(ranks > 0))
+            {
+                ranks = BigDouble.Zero;
+            }
+            BigDouble value = context.PassiveBase;
+            if (context.PassiveRankFactor != BigDouble.One)
+            {
+                value *= BigDouble.Pow(context.PassiveRankFactor, ranks);
+            }
+            return value;
         }
 
         private static BigDouble GetMaxBaseToResource(ResourceCostList baseCost)
@@ -510,6 +629,11 @@ namespace OrbQoLMod.Patches
 
         private static BigDouble GetPassiveCostModAt(RankContext context, BigDouble level)
         {
+            if (context.HasClosedRankCostForm)
+            {
+                return GetPassiveValueAtRank(
+                    context, StructureSO_LevelHelpers.GetRanks(context.Structure, level));
+            }
             BigDouble currentRanks = StructureSO_LevelHelpers.GetRanks(
                 context.Structure, context.CurrentLevel);
             BigDouble targetRanks = StructureSO_LevelHelpers.GetRanks(context.Structure, level);
@@ -537,6 +661,11 @@ namespace OrbQoLMod.Patches
 
         private static BigDouble GetCostScalingAt(RankContext context, BigDouble level)
         {
+            if (context.HasClosedRankCostForm)
+            {
+                return GetScalingValueAtRank(
+                    context, StructureSO_LevelHelpers.GetRanks(context.Structure, level));
+            }
             if (!context.HasScalingPerRank)
             {
                 return context.Structure.costScalingMod.GetValue();
@@ -752,29 +881,6 @@ namespace OrbQoLMod.Patches
             return total;
         }
 
-        private static BigDouble GetBatchLogCostRatio(
-            StructureSO structure,
-            RankContext context,
-            BigDouble startLevel,
-            int count)
-        {
-            if (context.SupportsScalarFactor
-                && context.MaxBaseToResource > 0
-                && !BigDouble.IsInfinity(context.MaxBaseToResource)
-                && !BigDouble.IsNaN(context.MaxBaseToResource))
-            {
-                BigDouble factor = GetBatchCostFactorSegments(
-                    context, startLevel, count);
-                if (factor >= 0
-                    && !BigDouble.IsInfinity(factor)
-                    && !BigDouble.IsNaN(factor))
-                {
-                    return (context.MaxBaseToResource * factor).log10();
-                }
-            }
-            return GetLogCostRatio(GetBatchCost(
-                structure, context, startLevel, count, allowFastModel: true));
-        }
 
         private static ResourceCostList SumLevelsBig(
             ResourceCostList source, BigDouble ratio, BigDouble start, BigDouble endExclusive)
@@ -1259,6 +1365,345 @@ namespace OrbQoLMod.Patches
         }
         private const int MaxBatchSegments = 4096;
 
+        private static BigDouble GetFactorBudget(RankContext context)
+        {
+            BigDouble min = BigDouble.PositiveInfinity;
+            bool hasCost = false;
+            foreach (ResourceTuple tuple in context.BaseCost.costs)
+            {
+                if (tuple.resource == null)
+                {
+                    continue;
+                }
+                BigDouble baseValue = BigDoubleBridge.ToNew(tuple.GetValue());
+                if (!(baseValue > 0))
+                {
+                    continue;
+                }
+                BigDouble available;
+                if (tuple.resource.bandwidthResource)
+                {
+                    available = BigDoubleBridge.ToNew(tuple.resource.GetMissing());
+                }
+                else
+                {
+                    BigDouble quality = BigDoubleBridge.ToNew(
+                        tuple.resource.quality.AsPercent());
+                    if (!(quality > 0))
+                    {
+                        return BigDouble.Zero;
+                    }
+                    available = BigDoubleBridge.ToNew(tuple.resource.quantity) * quality;
+                }
+                if (!(available > 0) || BigDouble.IsNaN(available))
+                {
+                    return BigDouble.Zero;
+                }
+                BigDouble ratio = available / baseValue;
+                if (BigDouble.IsNaN(ratio))
+                {
+                    return BigDouble.Zero;
+                }
+                min = hasCost ? BigDouble.Min(min, ratio) : ratio;
+                hasCost = true;
+            }
+            return hasCost ? min : BigDouble.PositiveInfinity;
+        }
+
+        private static BigDouble LogBase(BigDouble value, BigDouble logBase)
+        {
+            if (!(value > 0))
+            {
+                return BigDouble.NegativeInfinity;
+            }
+            if (BigDouble.IsInfinity(value))
+            {
+                return BigDouble.PositiveInfinity;
+            }
+            return value.log(logBase);
+        }
+
+        private static BigDouble SolveRankProductExp(
+            BigDouble target,
+            BigDouble rankSize,
+            BigDouble scalingCoefficient,
+            BigDouble scalingLinearPerRank,
+            BigDouble scalingRankFactor)
+        {
+            if (!(target > 0)
+                || !(rankSize > 0)
+                || !(scalingCoefficient > 0))
+            {
+                return BigDouble.Zero;
+            }
+            BigDouble product = rankSize * scalingCoefficient;
+            if (!(product > 0))
+            {
+                return BigDouble.Zero;
+            }
+
+            if (scalingLinearPerRank > 0)
+            {
+                BigDouble c = BigDouble.One / (2 * scalingLinearPerRank);
+                BigDouble k = target / (product * scalingLinearPerRank);
+                if (!(k > 0))
+                {
+                    return BigDouble.Zero;
+                }
+                if (scalingRankFactor == BigDouble.One)
+                {
+                    return BigDouble.Max(k.sqrt() - c, BigDouble.Zero);
+                }
+                BigDouble a = scalingRankFactor.ln();
+                if (!(a > 0))
+                {
+                    return BigDouble.Zero;
+                }
+                BigDouble expPart = (a * c).exp();
+                BigDouble arg = (a / 2) * (k * expPart).sqrt();
+                if (!(arg > 0) || BigDouble.IsNaN(arg))
+                {
+                    return BigDouble.Zero;
+                }
+                BigDouble w = BigDouble.lambertw(arg);
+                if (BigDouble.IsNaN(w) || !(w > 0))
+                {
+                    return BigDouble.Zero;
+                }
+                BigDouble y = w * 2 / a;
+                BigDouble denom = 2 * y + a * y * y;
+                if (denom > 0)
+                {
+                    y += (c * c) / denom;
+                }
+                return BigDouble.Max(y - c, BigDouble.Zero);
+            }
+
+            BigDouble kLinear = target / product;
+            if (!(kLinear > 0))
+            {
+                return BigDouble.Zero;
+            }
+            if (scalingRankFactor == BigDouble.One)
+            {
+                return kLinear;
+            }
+            BigDouble aLinear = scalingRankFactor.ln();
+            if (!(aLinear > 0))
+            {
+                return BigDouble.Zero;
+            }
+            BigDouble argLinear = aLinear * kLinear;
+            if (!(argLinear > 0) || BigDouble.IsNaN(argLinear))
+            {
+                return BigDouble.Zero;
+            }
+            BigDouble wLinear = BigDouble.lambertw(argLinear);
+            if (BigDouble.IsNaN(wLinear) || !(wLinear > 0))
+            {
+                return BigDouble.Zero;
+            }
+            return BigDouble.Max(wLinear / aLinear, BigDouble.Zero);
+        }
+
+        private static bool bigDoubleIsFinite(BigDouble value)
+        {
+            return !BigDouble.IsNaN(value) && !BigDouble.IsInfinity(value);
+        }
+
+        private static BigDouble SumGeometricFactor(
+            BigDouble first, BigDouble ratio, BigDouble count)
+        {
+            if (!(count > 0))
+            {
+                return BigDouble.Zero;
+            }
+            if (BigDouble.IsNaN(first) || BigDouble.IsNaN(ratio) || !(first > 0) || !(ratio > 0))
+            {
+                return BigDouble.Zero;
+            }
+            if (ratio == BigDouble.One)
+            {
+                return first * count;
+            }
+            return first * (BigDouble.Pow(ratio, count) - BigDouble.One)
+                / (ratio - BigDouble.One);
+        }
+
+        private static BigDouble SolveGeometricCount(
+            BigDouble first, BigDouble ratio, BigDouble maxCount, BigDouble budget)
+        {
+            if (!(maxCount > 0) || !(budget > 0))
+            {
+                return BigDouble.Zero;
+            }
+            if (!(first > 0))
+            {
+                return maxCount;
+            }
+            if (maxCount == BigDouble.One)
+            {
+                return first <= budget ? BigDouble.One : BigDouble.Zero;
+            }
+            if (!(ratio > 0) || BigDouble.IsNaN(ratio))
+            {
+                return BigDouble.Zero;
+            }
+            if (ratio == BigDouble.One)
+            {
+                BigDouble linearCount = (budget / first).floor();
+                return BigDouble.Min(BigDouble.Max(linearCount, BigDouble.Zero), maxCount);
+            }
+            if (SumGeometricFactor(first, ratio, maxCount) <= budget)
+            {
+                return maxCount;
+            }
+            BigDouble target = BigDouble.One
+                + budget * (ratio - BigDouble.One) / first;
+            if (BigDouble.IsNaN(target) || !(target > 0))
+            {
+                return maxCount;
+            }
+            BigDouble count = LogBase(target, ratio).floor();
+            if (BigDouble.IsNaN(count) || count < 0)
+            {
+                count = BigDouble.Zero;
+            }
+            return BigDouble.Min(count, maxCount);
+        }
+
+        private static void GetRankBranchTerms(
+            RankContext context,
+            BigDouble rank,
+            BigDouble q,
+            out BigDouble scaling,
+            out BigDouble passive,
+            out BigDouble ratioFirst,
+            out BigDouble ratioSecond,
+            out BigDouble branchSplit)
+        {
+            scaling = GetScalingValueAtRank(context, rank).AsPercent();
+            passive = GetPassiveValueAtRank(context, rank);
+            ratioFirst = BigDouble.Pow(q, scaling - BigDouble.One);
+            ratioSecond = BigDouble.Pow(q, scaling);
+            if (passive > 0)
+            {
+                branchSplit = LogBase(100 / passive, q).floor();
+            }
+            else
+            {
+                branchSplit = BigDouble.PositiveInfinity;
+            }
+        }
+
+        private static BigDouble SumRankFactorRange(
+            RankContext context,
+            BigDouble rank,
+            BigDouble fromLevel,
+            BigDouble toLevel,
+            BigDouble q)
+        {
+            if (!(toLevel >= fromLevel))
+            {
+                return BigDouble.Zero;
+            }
+            GetRankBranchTerms(
+                context,
+                rank,
+                q,
+                out BigDouble scaling,
+                out BigDouble passive,
+                out BigDouble ratioFirst,
+                out BigDouble ratioSecond,
+                out BigDouble branchSplit);
+            BigDouble active = context.ActivePercent;
+            BigDouble total = BigDouble.Zero;
+
+            BigDouble firstEnd = BigDouble.Min(toLevel, branchSplit);
+            if (firstEnd >= fromLevel)
+            {
+                BigDouble countFirst = firstEnd - fromLevel + BigDouble.One;
+                BigDouble firstTerm = active
+                    * BigDouble.Pow(q, (scaling - BigDouble.One) * fromLevel);
+                total += SumGeometricFactor(firstTerm, ratioFirst, countFirst);
+            }
+
+            BigDouble secondStart = BigDouble.Max(fromLevel, branchSplit + BigDouble.One);
+            if (passive > 0 && toLevel >= secondStart)
+            {
+                BigDouble countSecond = toLevel - secondStart + BigDouble.One;
+                BigDouble firstTerm = active * passive / 100
+                    * BigDouble.Pow(q, scaling * secondStart);
+                total += SumGeometricFactor(firstTerm, ratioSecond, countSecond);
+            }
+            return total;
+        }
+
+        private static BigDouble SolveRankFactorRange(
+            RankContext context,
+            BigDouble rank,
+            BigDouble fromLevel,
+            BigDouble maxLevel,
+            BigDouble budget,
+            BigDouble q)
+        {
+            if (!(maxLevel >= fromLevel) || !(budget > 0))
+            {
+                return fromLevel - BigDouble.One;
+            }
+            GetRankBranchTerms(
+                context,
+                rank,
+                q,
+                out BigDouble scaling,
+                out BigDouble passive,
+                out BigDouble ratioFirst,
+                out BigDouble ratioSecond,
+                out BigDouble branchSplit);
+            BigDouble active = context.ActivePercent;
+            BigDouble remaining = budget;
+
+            BigDouble firstEnd = BigDouble.Min(maxLevel, branchSplit);
+            if (firstEnd >= fromLevel)
+            {
+                BigDouble available = firstEnd - fromLevel + BigDouble.One;
+                BigDouble firstTerm = active
+                    * BigDouble.Pow(q, (scaling - BigDouble.One) * fromLevel);
+                BigDouble count = SolveGeometricCount(
+                    firstTerm, ratioFirst, available, remaining);
+                if (count < available)
+                {
+                    return count <= 0
+                        ? fromLevel - BigDouble.One
+                        : fromLevel + count - BigDouble.One;
+                }
+                remaining -= SumGeometricFactor(firstTerm, ratioFirst, available);
+                if (!(remaining > 0))
+                {
+                    return firstEnd;
+                }
+            }
+
+            BigDouble secondStart = BigDouble.Max(fromLevel, branchSplit + BigDouble.One);
+            if (maxLevel < secondStart)
+            {
+                return BigDouble.Min(maxLevel, BigDouble.Max(fromLevel - BigDouble.One, firstEnd));
+            }
+            if (!(passive > 0))
+            {
+                BigDouble lastFirst = BigDouble.Min(maxLevel, branchSplit);
+                return lastFirst >= fromLevel ? lastFirst : fromLevel - BigDouble.One;
+            }
+            BigDouble secondAvailable = maxLevel - secondStart + BigDouble.One;
+            BigDouble secondTerm = active * passive / 100
+                * BigDouble.Pow(q, scaling * secondStart);
+            BigDouble secondCount = SolveGeometricCount(
+                secondTerm, ratioSecond, secondAvailable, remaining);
+            return secondCount <= 0
+                ? secondStart - BigDouble.One
+                : secondStart + secondCount - BigDouble.One;
+        }
+
         public static int GetMaxAffordableCountOneShot(
             StructureSO structure, BigDouble startLevel, BigDouble cap)
         {
@@ -1266,215 +1711,204 @@ namespace OrbQoLMod.Patches
             {
                 return 0;
             }
-
             int maxCap = cap.ToInt();
             if (maxCap <= 0)
             {
                 return 0;
             }
+            if (startLevel < 0)
+            {
+                startLevel = BigDouble.Zero;
+            }
 
             RankContext context = CreateRankContext(structure);
-            ResourceCostList firstCost = GetNextCostAt(context, startLevel);
-            if (firstCost.costs.Count == 0)
-            {
-                return maxCap;
-            }
-            if (!firstCost.HasEnough())
+            if (!context.SupportsScalarFactor
+                || !context.HasClosedRankCostForm
+                || !(context.QuantityAdjust > 0)
+                || BigDouble.IsNaN(context.QuantityAdjust))
             {
                 return 0;
             }
 
-            bool hasPositiveCost = false;
-            foreach (ResourceTuple tuple in firstCost.costs)
+            BigDouble q = context.QuantityAdjust;
+            BigDouble active = context.ActivePercent;
+            if (BigDouble.IsNaN(active) || active <= 0)
             {
-                if (tuple.resource != null
-                    && BigDoubleBridge.ToNew(tuple.GetValue()) > 0)
-                {
-                    hasPositiveCost = true;
-                    break;
-                }
+                return maxCap;
             }
-            if (!hasPositiveCost)
+            BigDouble budget = GetFactorBudget(context);
+            if (BigDouble.IsNaN(budget) || budget <= 0)
+            {
+                return 0;
+            }
+            if (BigDouble.IsInfinity(budget))
             {
                 return maxCap;
             }
 
-            BigDouble maxLog = GetBatchLogCostRatio(
-                structure, context, startLevel, maxCap);
-            if (maxLog <= 0)
+            ResourceCostList roundedFirst = GetNextCostAt(context, startLevel);
+            if (!roundedFirst.HasEnough())
             {
-                return maxCap;
+                return 0;
             }
-            if (maxCap <= 1)
+            BigDouble firstFactor = GetCostFactorAt(context, startLevel);
+            if (BigDouble.IsNaN(firstFactor))
+            {
+                return 0;
+            }
+            if (firstFactor > budget)
             {
                 return 1;
             }
 
-            BigDouble maxConstant = GetMaxConstant(firstCost);
-            if (!(maxConstant > 0))
+            BigDouble maxLevel = startLevel + (maxCap - BigDouble.One);
+            if (!(maxLevel > startLevel))
+            {
+                return maxCap;
+            }
+            if (q == BigDouble.One)
             {
                 return 0;
             }
 
-            int hi = Math.Min(
-                maxCap,
-                Math.Max(2, maxConstant.ToInt()));
-            BigDouble hiLog = hi == maxCap
-                ? maxLog
-                : GetBatchLogCostRatio(structure, context, startLevel, hi);
-            while (hiLog <= 0 && hi < maxCap)
+            BigDouble startRank = StructureSO_LevelHelpers.GetRanks(structure, startLevel);
+            if (!(startRank >= 0))
             {
-                hi = hi > int.MaxValue / 2
-                    ? maxCap
-                    : Math.Min(maxCap, hi * 2);
-                hiLog = hi == maxCap
-                    ? maxLog
-                    : GetBatchLogCostRatio(structure, context, startLevel, hi);
+                startRank = BigDouble.Zero;
             }
-            if (hiLog <= 0)
+            BigDouble startRankEnd = (startRank + BigDouble.One) * context.RankSize
+                - BigDouble.One;
+            BigDouble capInStartRank = BigDouble.Min(maxLevel, startRankEnd);
+            BigDouble maxInStart = SolveRankFactorRange(
+                context, startRank, startLevel, capInStartRank, budget, q);
+            if (maxInStart < capInStartRank)
+            {
+                if (maxInStart < startLevel)
+                {
+                    return 1;
+                }
+                BigDouble earlyCount = maxInStart - startLevel + BigDouble.One;
+                if (earlyCount < 0)
+                {
+                    return 0;
+                }
+                if (earlyCount > maxCap)
+                {
+                    return maxCap;
+                }
+                return BigDouble.Max(earlyCount, BigDouble.Zero).ToInt();
+            }
+            if (capInStartRank >= maxLevel)
             {
                 return maxCap;
             }
 
-            int lo = 1;
-            BigDouble loLog = GetLogCostRatio(firstCost);
-            while (hi > 1)
+            BigDouble startRankCost = SumRankFactorRange(
+                context, startRank, startLevel, startRankEnd, q);
+            BigDouble remainingBudget = budget - startRankCost;
+            if (!(remainingBudget > 0))
             {
-                int next = hi / 2;
-                if (next <= 0)
+                BigDouble toRankEnd = startRankEnd - startLevel + BigDouble.One;
+                if (toRankEnd > maxCap)
                 {
-                    break;
+                    toRankEnd = maxCap;
                 }
-                BigDouble nextLog = GetBatchLogCostRatio(
-                    structure, context, startLevel, next);
-                if (nextLog <= 0)
-                {
-                    lo = next;
-                    loLog = nextLog;
-                    break;
-                }
-                hi = next;
-                hiLog = nextLog;
-            }
-            if (hi <= lo)
-            {
-                return Math.Max(lo, 1);
+                return BigDouble.Max(toRankEnd, BigDouble.Zero).ToInt();
             }
 
-            bool lastLo = false;
-            bool lastHi = false;
-            for (int iteration = 0; iteration < 12 && hi - lo > 1; iteration++)
+            BigDouble t1 = LogBase(remainingBudget / active, q);
+            if (BigDouble.IsNaN(t1) || !(t1 >= 0))
             {
-                int guess;
-                BigDouble denominator = hiLog - loLog;
-                if (!(denominator > 0)
-                    || BigDouble.IsInfinity(denominator)
-                    || BigDouble.IsNaN(denominator))
+                return 1;
+            }
+            BigDouble scalingCoefficient = context.ScalingBase / 100;
+            BigDouble maxRank = StructureSO_LevelHelpers.GetRanks(structure, maxLevel);
+            if (!(maxRank >= 0))
+            {
+                maxRank = BigDouble.Zero;
+            }
+            BigDouble rankEstimate = BigDouble.Zero;
+            if (bigDoubleIsFinite(t1))
+            {
+                rankEstimate = SolveRankProductExp(
+                    t1,
+                    context.RankSize,
+                    scalingCoefficient,
+                    context.ScalingRankLinear,
+                    context.ScalingRankFactor);
+            }
+            if (context.PassiveBase > 0 && context.PassiveRankFactor > 0)
+            {
+                BigDouble t20 = LogBase(100 * remainingBudget / active, q)
+                    - LogBase(context.PassiveBase, q);
+                if (BigDouble.IsNaN(t20) || !(t20 >= 0))
                 {
-                    guess = lo + (hi - lo) / 2;
+                    BigDouble toRankEnd = startRankEnd - startLevel + BigDouble.One;
+                    if (toRankEnd > maxCap)
+                    {
+                        toRankEnd = maxCap;
+                    }
+                    return BigDouble.Max(toRankEnd, BigDouble.Zero).ToInt();
                 }
-                else
+                if (bigDoubleIsFinite(t20))
                 {
-                    BigDouble fraction = hiLog / denominator;
-                    if (!(fraction > 0))
+                    BigDouble rankEstimate2 = SolveRankProductExp(
+                        t20,
+                        context.RankSize,
+                        scalingCoefficient,
+                        context.ScalingRankLinear,
+                        context.ScalingRankFactor);
+                    if (rankEstimate2 < rankEstimate || !(rankEstimate > 0))
                     {
-                        fraction = BigDouble.Zero;
+                        rankEstimate = rankEstimate2;
                     }
-                    if (fraction > BigDouble.One)
-                    {
-                        fraction = BigDouble.One;
-                    }
-                    guess = (hi - fraction * (hi - lo)).floor().ToInt();
-                    if (guess <= lo)
-                    {
-                        guess = lo + 1;
-                    }
-                    if (guess >= hi)
-                    {
-                        guess = hi - 1;
-                    }
-                }
-
-                BigDouble logRatio = GetBatchLogCostRatio(
-                    structure, context, startLevel, guess);
-                if (logRatio <= 0)
-                {
-                    lo = guess;
-                    loLog = logRatio;
-                    if (lastHi)
-                    {
-                        hiLog *= 0.5;
-                    }
-                    lastLo = true;
-                    lastHi = false;
-                }
-                else
-                {
-                    hi = guess;
-                    hiLog = logRatio;
-                    if (lastLo)
-                    {
-                        loLog *= 0.5;
-                    }
-                    lastLo = false;
-                    lastHi = true;
                 }
             }
-            return Math.Max(lo, 1);
-        }
 
-        private static BigDouble GetMaxConstant(ResourceCostList cost)
-        {
-            BigDouble max = BigDouble.Zero;
-            bool hasCost = false;
-            foreach (ResourceTuple tuple in cost.costs)
+            BigDouble boundaryRank = BigDouble.Min(rankEstimate.floor(), maxRank);
+            if (boundaryRank <= startRank)
             {
-                if (tuple.resource == null)
-                {
-                    continue;
-                }
-                BigDouble value = BigDoubleBridge.ToNew(tuple.GetValue());
-                if (value <= 0)
-                {
-                    continue;
-                }
-                BigDouble quantity = BigDoubleBridge.ToNew(tuple.resource.quantity);
-                if (!(quantity > 0))
-                {
-                    return BigDouble.Zero;
-                }
-                BigDouble available = quantity / value;
-                max = hasCost ? BigDouble.Min(max, available) : available;
-                hasCost = true;
+                boundaryRank = startRank + BigDouble.One;
             }
-            return hasCost ? max : BigDouble.MaxValue;
-        }
+            if (boundaryRank > maxRank)
+            {
+                boundaryRank = maxRank;
+            }
+            if (boundaryRank <= startRank)
+            {
+                BigDouble toRankEnd = startRankEnd - startLevel + BigDouble.One;
+                if (toRankEnd > maxCap)
+                {
+                    toRankEnd = maxCap;
+                }
+                return BigDouble.Max(toRankEnd, BigDouble.Zero).ToInt();
+            }
 
-        private static BigDouble GetLogCostRatio(ResourceCostList cost)
-        {
-            BigDouble max = BigDouble.Zero;
-            bool hasCost = false;
-            foreach (ResourceTuple tuple in cost.costs)
+            BigDouble boundaryRankStart = boundaryRank * context.RankSize;
+            BigDouble boundaryRankEnd = (boundaryRank + BigDouble.One) * context.RankSize
+                - BigDouble.One;
+            BigDouble boundaryMax = BigDouble.Min(maxLevel, boundaryRankEnd);
+            BigDouble boundaryLevel = SolveRankFactorRange(
+                context, boundaryRank, boundaryRankStart, boundaryMax,
+                remainingBudget, q);
+            if (boundaryLevel < startLevel)
             {
-                if (tuple.resource == null)
-                {
-                    continue;
-                }
-                BigDouble value = BigDoubleBridge.ToNew(tuple.GetValue());
-                if (value <= 0)
-                {
-                    continue;
-                }
-                BigDouble quantity = BigDoubleBridge.ToNew(tuple.resource.quantity);
-                if (!(quantity > 0))
-                {
-                    return BigDouble.PositiveInfinity;
-                }
-                BigDouble ratio = value / quantity;
-                max = hasCost ? BigDouble.Max(max, ratio) : ratio;
-                hasCost = true;
+                return 1;
             }
-            return hasCost ? max.log10() : BigDouble.NegativeInfinity;
+            if (boundaryLevel < boundaryRankStart)
+            {
+                boundaryLevel = boundaryRankStart - BigDouble.One;
+            }
+            BigDouble count = (boundaryLevel - startLevel).floor() + BigDouble.One;
+            if (count < 0)
+            {
+                return 0;
+            }
+            if (count > maxCap)
+            {
+                return maxCap;
+            }
+            return BigDouble.Max(count, BigDouble.Zero).ToInt();
         }
 
         private static BigDouble GetCostRatioValueAt(RankContext context, BigDouble level)
@@ -2072,7 +2506,7 @@ namespace OrbQoLMod.Patches
 
             BigDouble integerCount = countBig.floor();
             int count = integerCount.ToInt();
-            if (count > 0)
+            if (integerCount > 0)
             {
                 StructureSO_Helpers.GetBatchCost(__instance, startLevelBig, count).PerformCost();
                 StructureSO_Helpers.QueueBuildBig(__instance, integerCount);
@@ -2081,10 +2515,11 @@ namespace OrbQoLMod.Patches
                 {
                     __instance.queueTimeLeft = __instance.GetActionTime();
                 }
-                if (count > 1)
+                if (integerCount > 1)
                 {
-                    EventLogManager.CreateMousePopup(LocalizationManager.GetString("Structure", 4, count.ToString(), __instance.GetName()));
-                    EventLogManager.CreateLog("Purchased x" + count, __instance)
+                    string countText = Utils.BeautifyNumber(BigDoubleBridge.ToOld(integerCount));
+                    EventLogManager.CreateMousePopup(LocalizationManager.GetString("Structure", 4, countText, __instance.GetName()));
+                    EventLogManager.CreateLog("Purchased x" + countText, __instance)
                         .SetExtra("Lv " + startLevelBig.ToString() + " -> " + (startLevelBig + integerCount).ToString());
                 }
                 else
