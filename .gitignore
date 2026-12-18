@@ -4,3 +4,6 @@
 
 # Game Assets
 OoC Assets/
+
+# Local profiler captures, tools, symbols, and scratch analysis
+profiles/

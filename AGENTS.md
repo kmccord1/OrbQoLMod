@@ -6,7 +6,9 @@ This is a BepInEx 5 plugin for **Orb of Creation**. It uses **HarmonyX** (the Ha
   `C:\Program Files (x86)\Steam\steamapps\common\Orb of Creation`
 - Build with `dotnet build OrbQoLMod/OrbQoLMod.csproj`.
 - The build copies `OrbQoLMod.dll` into `BepInEx/plugins`.
-- `OOC Assets/` is read-only reference data. Never write to it.
+- `OoC Assets/...` is read-only reference data. Never write to it.
+- Read `OoC Assets/ExportedProject/Assets/Scripts/...` for game scripts.
+- This project is connected to a repo (`https://github.com/kmccord1/OrbQoLMod`), do not push anything, this should be left to the user, it is a good idea though to check current state on git.
 
 ## Working rules (read first)
 
@@ -14,6 +16,7 @@ This is a BepInEx 5 plugin for **Orb of Creation**. It uses **HarmonyX** (the Ha
 - **BreakEternity's BigDouble math can be unrepresentable at layers >0 and <0.** Operations such as adding, subtracting, multiplying, dividing can mean absolutely nothing againt extremely large values such as ee10 or greater. Make sure BigDouble work does not break on larger layers and works in the full layers 0 - 1.79e308 range, including tiny layers like -1 and lower.
 - **Do not introduce new save fields for BE sidecars** (for example `____BD` or `____BIG` fields). Keep the existing save schema; serialize sidecar values through existing fields/compatible JSON values, never by adding new persistent members to game save data types.
 - **If a large task gets stuck after many changes, do NOT revert or undo it yourself.** Report the blocking issue and ask for help. Leave undoing large changes to the user.
+- **Build and TestSave need no separate elevation request in the current DSH desktop profile.** Its tool allowlist already covers the exact build command `dotnet build OrbQoLMod/OrbQoLMod.csproj` and `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/TestSave.ps1` with any arguments. Do not ask the user for elevation or pass `sandbox_permissions`/`justification` for those commands. This does not permit agents to run the windowed profiling scripts.
 
 ## Project layout
 
@@ -286,6 +289,28 @@ Rules for this project:
 
 The BigDouble redirects in `Patches/BigDouble.cs` follow these rules. Preserve them when adding new patches.
 
+## CPU and memory profiling (required for runtime code changes)
+
+Profiling is part of editing this project, not only something to do after a performance report. For **every runtime project-code change** (patches, math helpers, UI/update loops, data structures, serialization, or anything that could affect startup/gameplay work or allocations), the agent must check **both** profilers for the target and report what they showed:
+
+- **CPU performance — Superluminal Performance.** Use it to find and compare real CPU hot functions/call paths: sampled native + managed stacks, thread activity, exclusive/inclusive time. It is the CPU profiler. Follow the linked DSH Superluminal MCP tools; they analyze saved captures.
+- **Memory — Owlcat Mono Profiler.** Use it to find and compare managed allocation types/call stacks, heap growth, and the process committed/working-set/GC-heap series. It is the memory profiler. Use `scripts/OwlcatQuery.ps1` on saved `.owl` captures.
+
+Both checks are required for runtime code changes. A lower CPU number does not show an allocation improvement, a smaller heap/growth result does not show a CPU improvement, and a passing build or functional test shows neither. Read [docs/PROFILING.md](docs/PROFILING.md) for the installed layout, commands, limitations, and validation evidence before using the tools.
+
+### Required workflow
+
+1. **Define the target and baseline.** Identify the save, action, and time window that exercise the changed code. Capture the baseline for that scenario before optimizing when possible; use the same save, duration, and activity for baseline and candidate. Include startup in the recordings, so choose enough duration to reach and repeat the real action after the save loads. A new capture for a different scenario is not a before/after comparison.
+2. **Request user-run live captures.** Coding agents must **never launch the game windowed**, including by running `scripts/ProfileCpu.ps1` or `scripts/ProfileMemory.ps1`. Ask the user to run the relevant scripts from a PowerShell terminal in the repository with a clear filename label, for example:
+   - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ProfileCpu.ps1 -DurationSeconds 60 -Label <scenario-before>`
+   - `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/ProfileMemory.ps1 -DurationSeconds 60 -Label <scenario-before>`
+   The CPU script self-elevates for Superluminal, resolves symbols, and prints the analyzed `profiles/cpu/<stem>/<stem>.session` path. The memory script records the ordinary modded game with the local bridge and prints `profiles/memory/<stem>.owl`; the user should close the game normally only after `Memory capture saved` so the script removes the bridge. Both recordings include startup and may take time after gameplay ends to pack/resolve.
+3. **Analyze both saved results yourself.** Refresh the DSH `mcp__superluminal__*` tool names from the live tools object. Open the **inner `.session` file** with `session.Open`, not the directory or raw `.etl`. Check capture duration/process/thread metadata, inspect `functionlist.Open` (regex full-match, for example `.*OrbQoLMod.*`, no Limit there) then `GetFunctions`, and use call-graph tools to locate callers/callees. For memory run `powershell -NoProfile -ExecutionPolicy Bypass -File scripts/OwlcatQuery.ps1 -Capture profiles/memory/<stem>.owl -Command summary`, then use `frames`, `top-types`, `growth`, and call-stack/object commands to find when and where allocations grow. The wrapper sets the required workspace TEMP root; do not bypass it.
+4. **Optimize from evidence, then repeat both checks.** Change one hypothesis at a time, rebuild, get the candidate captures for the same scenario, and compare both CPU and memory. Headless captures may validate that instrumentation works, but batchmode has no representative gameplay frame series and does not replace live measurements. Headless `scripts/TestSave.ps1` runs still establish functional/save correctness independently; they do not establish a performance or allocation win.
+5. **Report evidence, not guesses.** Before finishing, list the actual baseline and candidate capture paths (or the paths the user supplied) and the observed CPU hot-path and memory-growth results for each. State the workload and any missing representative data. If the user has not supplied live captures, explicitly say **live CPU and memory validation is pending user-run captures** and give the exact commands needed; never claim both profiling checks were completed or that the change improved CPU or memory when only a build/test or a headless smoke capture exists.
+
+Superluminal on this machine is a locally patched install with the updater disabled and trial token removed; its MCP works without activation. Typical tools under `profiles/` are ignored local binaries. Do not reinstall, run a Superluminal installer/repair/update, restore originals over the installed binaries, commit `profiles/`, or redistribute patched Superluminal files. Do not stage `OwlcatProfilerBridge.dll` in a shipped plugin set; the local memory script stages and removes it for a capture only. Agents analyzing saved captures do not need to launch the game and must not modify installed profiler binaries.
+
 ## Real-save headless testing (`-testsave`)
 
 Gameplay/save changes must be exercised against a real save. Launching with `-testsave`:
@@ -338,5 +363,6 @@ The game does not exit on its own; terminate only the `-testsave` process tree (
 4. Check the return type and `this` type: if either is a struct, follow the struct-corruption rules above.
 5. Build with `dotnet build OrbQoLMod/OrbQoLMod.csproj`.
 6. Testing: agents must ONLY run headless checks, `-batchmode -nographics -logFile <path>`. For gameplay/save changes, always test with a real save using `-testsave` (prefer `scripts/TestSave.ps1`) and wait for `[TestSave] READY` with `save-loaded=True`; confirm the real save files are unchanged and the temp save was written. Never launch the game in windowed mode. Windowed tests (for example UI/tooltip verification) have to be run by the user; ask them to test and report back.
-7. Remove temporary debug logging before finishing.
-8. Keep Harmony-bound types on `global::BigDouble`; use the per-file BE alias for the math and layer-aware skips.
+7. Profiling: for every runtime code change, check both CPU with Superluminal and memory with Owlcat under **CPU and memory profiling** above. Ask the user for baseline/candidate windowed captures, analyze both saved results, and report CPU hot-path and memory-growth evidence. Builds, headless tests, or a single profiler alone are not substitutes; state clearly when live validation is still pending.
+8. Remove temporary debug logging before finishing.
+9. Keep Harmony-bound types on `global::BigDouble`; use the per-file BE alias for the math and layer-aware skips.

@@ -59,3 +59,12 @@ Replace the existing `BepInEx\plugins\OrbQoLMod.dll` with the new build. No conf
 Delete `BepInEx\plugins\OrbQoLMod.dll`. BepInEx itself can stay installed.
 
 > **Save note:** The mod writes numbers in an extended format. Back up your save before installing. Saves created or re-saved with the mod loaded may not be readable by an unmodded game.
+
+## Development profiling
+
+CPU and memory optimization use two complementary profilers. [PROFILING.md](docs/PROFILING.md) documents the local setup, agent analysis tools, and the required validation workflow. Live windowed captures are user-run:
+
+- **CPU (Superluminal):** `scripts/ProfileCpu.ps1` records the modded game with native and managed call stacks and resolves the capture for Superluminal MCP analysis.
+- **Memory (Owlcat Mono Profiler):** `scripts/ProfileMemory.ps1` records managed allocations and process memory through a local development bridge, without adding the bridge to the shipped plugin.
+
+The raw captures and local builds live under the ignored `profiles/` directory. Headless `scripts/TestSave.ps1` checks cover functional correctness only; changes to runtime project code require both CPU and memory evidence from representative captures.
