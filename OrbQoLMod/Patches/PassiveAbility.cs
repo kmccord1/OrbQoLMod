@@ -1,3 +1,8 @@
+using System;
+using System.Collections.Generic;
+using System.Reflection;
+using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using HarmonyLib;
 using Reaction;
 
@@ -7,6 +12,44 @@ namespace OrbQoLMod.Patches
 
     internal static class PassiveAbility_Helpers
     {
+        private static readonly ConditionalWeakTable<PassiveAbility, ScalingInfo> FrameScalingInfos =
+            new ConditionalWeakTable<PassiveAbility, ScalingInfo>();
+
+        [ThreadStatic]
+        private static ScalingInfo _scratchScalingInfo;
+
+        private static void RefreshScalingInfo(PassiveAbility ability, ScalingInfo target)
+        {
+            ScalingInfo_Helpers.CopyInto(target, ability.scaling, ability.reference.scalingMods);
+            ScalingValueModifierRecords_Helpers.ApplyToInto(ability.reference.scalingMods, target);
+            target.Multiply(ScalingType.Power, ability.reference.powerModifiers.Adjust(1));
+        }
+
+        public static void RefreshFrameScalingInfo(PassiveAbility ability)
+        {
+            if (ability == null || ability.reference == null)
+            {
+                return;
+            }
+            ScalingInfo buffer = FrameScalingInfos.GetValue(ability, static _ => new ScalingInfo());
+            RefreshScalingInfo(ability, buffer);
+            ability.frameScalingInfo = buffer;
+        }
+
+        public static ScalingInfo GetScratchScalingInfo(PassiveAbility ability)
+        {
+            if (ability == null || ability.reference == null)
+            {
+                return null;
+            }
+            if (_scratchScalingInfo == null)
+            {
+                _scratchScalingInfo = new ScalingInfo();
+            }
+            RefreshScalingInfo(ability, _scratchScalingInfo);
+            return _scratchScalingInfo;
+        }
+
         public static BigDouble GetWholeTokens(PassiveAbility ability)
         {
             if (ability == null)
@@ -16,6 +59,30 @@ namespace OrbQoLMod.Patches
             return BigDouble.Min(
                 BigDoubleBridge.ToNew(ability.tokens),
                 BigDoubleBridge.ToNew(ability.GetMaxTokens())).floor();
+        }
+
+        public static int GetWholeTokens(PassiveAbility ability, ScalingInfo scalingInfo)
+        {
+            if (ability == null)
+            {
+                return 0;
+            }
+            if (scalingInfo == null)
+            {
+                return GetWholeTokens(ability).ToInt();
+            }
+
+            BigDouble maxTokens = ability.HasMaxTokens()
+                ? BigDoubleBridge.ToNew(ability.reference.maxTokenScaling.Adjust(
+                    scalingInfo, ability.reference.maxTokens))
+                : (BigDouble)1000;
+            BigDouble tokens = BigDoubleBridge.ToNew(ability.tokens);
+            return BigDouble.Floor(BigDouble.Min(tokens, maxTokens)).ToInt();
+        }
+
+        public static int GetWholeTokensForFrame(PassiveAbility ability)
+        {
+            return ability == null ? 0 : GetWholeTokens(ability, ability.GetFrameScalingInfo());
         }
 
         public static bool CheckTriggerBig(
@@ -158,6 +225,136 @@ namespace OrbQoLMod.Patches
             }
 
             PassiveAbility_Helpers.CheckTriggerBig(__instance, reactionTrigger, times);
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PassiveAbility), "IncrementDurations")]
+    internal static class PassiveAbility_IncrementDurations
+    {
+        [HarmonyTranspiler]
+        private static IEnumerable<CodeInstruction> Transpiler(IEnumerable<CodeInstruction> instructions)
+        {
+            MethodInfo original = AccessTools.Method(
+                typeof(PassiveAbility), nameof(PassiveAbility.GetWholeTokens));
+            MethodInfo replacement = AccessTools.Method(
+                typeof(PassiveAbility_Helpers), nameof(PassiveAbility_Helpers.GetWholeTokensForFrame));
+
+            foreach (CodeInstruction instruction in instructions)
+            {
+                if ((instruction.opcode == OpCodes.Call || instruction.opcode == OpCodes.Callvirt)
+                    && instruction.operand is MethodInfo method
+                    && method == original)
+                {
+                    CodeInstruction call = new CodeInstruction(OpCodes.Call, replacement);
+                    call.labels.AddRange(instruction.labels);
+                    call.blocks.AddRange(instruction.blocks);
+                    yield return call;
+                    continue;
+                }
+                yield return instruction;
+            }
+        }
+    }
+
+    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.Increment))]
+    internal static class PassiveAbility_Increment
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PassiveAbility __instance, float deltaTime)
+        {
+            if (__instance == null || __instance.reference == null)
+            {
+                return true;
+            }
+            PassiveAbility_Helpers.RefreshFrameScalingInfo(__instance);
+            if (__instance.currentCooldown > 0)
+            {
+                __instance.currentCooldown -= (global::BigDouble)deltaTime;
+                if (__instance.currentCooldown <= 0)
+                {
+                    __instance.ExitCooldown();
+                }
+            }
+            if (__instance.isRepeating)
+            {
+                __instance.repeaterTimer.Increment(deltaTime);
+            }
+            __instance.IncrementTokenRate(deltaTime);
+            __instance.IncrementDurations(deltaTime);
+            if (__instance.queuedUpToReapply && __instance.isPassiveActive)
+            {
+                __instance.ReapplyEffects();
+            }
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.SlowIncrement))]
+    internal static class PassiveAbility_SlowIncrement
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PassiveAbility __instance, float deltaTime)
+        {
+            if (__instance == null || __instance.reference == null)
+            {
+                return true;
+            }
+
+            ScalingInfo scalingInfo = PassiveAbility_Helpers.GetScratchScalingInfo(__instance);
+            bool tokensChanged = PassiveAbility_Helpers.GetWholeTokens(__instance, scalingInfo)
+                != __instance.lastTokens;
+            if (__instance.effectApplicationObserver.IsUpdated() || tokensChanged)
+            {
+                __instance.ReapplyEffects();
+            }
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PassiveAbility), nameof(PassiveAbility.GetWholeTokens))]
+    internal static class PassiveAbility_GetWholeTokens
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PassiveAbility __instance, ref int __result)
+        {
+            if (__instance == null || __instance.reference == null)
+            {
+                return true;
+            }
+            __result = PassiveAbility_Helpers.GetWholeTokens(
+                __instance, PassiveAbility_Helpers.GetScratchScalingInfo(__instance));
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PassiveAbility), "InternalChangeTokens")]
+    internal static class PassiveAbility_InternalChangeTokens
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PassiveAbility __instance, global::BigDouble tokenChange, ref bool __result)
+        {
+            if (__instance == null || __instance.reference == null)
+            {
+                return true;
+            }
+            ScalingInfo scalingInfo = PassiveAbility_Helpers.GetScratchScalingInfo(__instance);
+            if (scalingInfo == null)
+            {
+                return true;
+            }
+            BigDouble maxTokens = __instance.HasMaxTokens()
+                ? BigDoubleBridge.ToNew(__instance.reference.maxTokenScaling.Adjust(scalingInfo, __instance.reference.maxTokens))
+                : (BigDouble)1000;
+            BigDouble tokens = BigDoubleBridge.ToNew(__instance.tokens);
+            int wholeBefore = BigDouble.Floor(BigDouble.Min(tokens, maxTokens)).ToInt();
+            BigDouble updated = BigDouble.Max(tokens + BigDoubleBridge.ToNew(tokenChange), BigDouble.Zero);
+            if (__instance.HasMaxTokens())
+            {
+                updated = BigDouble.Min(updated, maxTokens + BigDouble.One);
+            }
+            __instance.tokens = BigDoubleBridge.ToOld(updated);
+            __result = wholeBefore != BigDouble.Floor(BigDouble.Min(updated, maxTokens)).ToInt();
             return false;
         }
     }

@@ -135,7 +135,7 @@ namespace OrbQoLMod.Patches
             return ComputeRequiredXpAt(container, Get(container));
         }
 
-        private static string Describe(ExperienceContainer container)
+        internal static string Describe(ExperienceContainer container)
         {
             string referenceName = null;
             string referenceType = null;
@@ -262,7 +262,7 @@ namespace OrbQoLMod.Patches
                 return BigDouble.Zero;
             }
 
-            ScalingModel model = ScalingModel.TryCreateForContainer(container, Describe(container));
+            ScalingModel model = ScalingModel.TryCreateForContainer(container, null);
             if (model == null)
             {
                 return BigDouble.Zero;
@@ -329,7 +329,7 @@ namespace OrbQoLMod.Patches
                 return 0;
             }
 
-            ScalingModel model = ScalingModel.TryCreateForContainer(container, Describe(container));
+            ScalingModel model = ScalingModel.TryCreateForContainer(container, null);
             if (model == null)
             {
                 return 0;

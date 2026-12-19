@@ -4,6 +4,7 @@ using System.Globalization;
 using System.Linq;
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Text;
 using HarmonyLib;
@@ -530,8 +531,9 @@ using UnityEngine;
         private int ExternalIndex => (int)(layerStorage & EXTERNAL_INDEX_MASK);
 
         public double sign {
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
             get {
-                if (IsExternal) {
+                if ((layerStorage & MARKER_BITS_MASK) == EXTERNAL_MARKER) {
                     return BigDoubleExternals.Get(ExternalIndex).Sign;
                 }
                 if (layerStorage == 0) {
@@ -541,7 +543,7 @@ using UnityEngine;
                 return (int)((layerStorage & SIGN_BITS_MASK) >> 60) - 1;
             }
             set {
-                if (IsExternal) {
+                if ((layerStorage & MARKER_BITS_MASK) == EXTERNAL_MARKER) {
                     BigDoubleExternal current = BigDoubleExternals.Get(ExternalIndex);
                     SetExternal(value, current.Mag, current.Layer);
                     return;
@@ -556,9 +558,10 @@ using UnityEngine;
         private ulong layerStorage;
 
         public double mag {
-            get => IsExternal ? BigDoubleExternals.Get(ExternalIndex).Mag : magBits;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (layerStorage & MARKER_BITS_MASK) == EXTERNAL_MARKER ? BigDoubleExternals.Get(ExternalIndex).Mag : magBits;
             set {
-                if (IsExternal) {
+                if ((layerStorage & MARKER_BITS_MASK) == EXTERNAL_MARKER) {
                     BigDoubleExternal current = BigDoubleExternals.Get(ExternalIndex);
                     SetExternal(current.Sign, value, current.Layer);
                     return;
@@ -569,7 +572,8 @@ using UnityEngine;
         }
 
         public double layer {
-            get => IsExternal ? BigDoubleExternals.Get(ExternalIndex).Layer : layerStorage & LAYER_BITS_MASK;
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get => (layerStorage & MARKER_BITS_MASK) == EXTERNAL_MARKER ? BigDoubleExternals.Get(ExternalIndex).Layer : layerStorage & LAYER_BITS_MASK;
             set {
                 double currentSign = sign;
                 double currentMag = mag;
@@ -925,10 +929,16 @@ using UnityEngine;
         }
 
         public static bool isNaN(BigDouble value) {
+            if ((value.layerStorage & MARKER_BITS_MASK) == NEW_FORMAT_MARKER) {
+                return double.IsNaN(value.magBits);
+            }
             return double.IsNaN(value.sign) || double.IsNaN(value.layer) || double.IsNaN(value.mag);
         }
 
         public static bool isFinite(BigDouble value) {
+            if ((value.layerStorage & MARKER_BITS_MASK) == NEW_FORMAT_MARKER) {
+                return IsFinite(value.magBits);
+            }
             return IsFinite(value.sign) && IsFinite(value.layer) && IsFinite(value.mag);
         }
 
@@ -1327,20 +1337,94 @@ using UnityEngine;
         }
 
         public BigDouble normalize() {
-            /*
-            PSEUDOCODE:
-            Whenever we are partially 0 (sign is 0 or mag and layer is 0), make it fully 0.
-            Whenever we are at or hit layer 0, extract sign from negative mag.
-            If layer === 0 and mag < FIRST_NEG_LAYER (1/9e15), shift to 'first negative layer' (add layer, log10 mag).
-            While abs(mag) > EXP_LIMIT (9e15), layer += 1, mag = maglog10(mag).
-            While abs(mag) < LAYER_DOWN (15.954) and layer > 0, layer -= 1, mag = pow(10, mag).
-        
-            When we're done, all of the following should be true OR one of the numbers is not IsFinite OR layer is not IsInteger (error state):
-            Any 0 is totally zero (0, 0, 0).
-            Anything layer 0 has mag 0 OR mag > 1/9e15 and < 9e15.
-            Anything layer 1 or higher has abs(mag) >= 15.954 and < 9e15.
-            We will assume in calculations that all decs are either erroneous or satisfy these criteria. (Otherwise: Garbage in, garbage out.)
-            */
+            // External handles and legacy values keep the property-based path.
+            if ((layerStorage & MARKER_BITS_MASK) != NEW_FORMAT_MARKER) {
+                return normalizeSlow();
+            }
+
+            // Inline values are normalized entirely in locals. Writing the tuple once
+            // avoids repeated sign/mag/layer getter and setter calls on the hot path.
+            double signValue = (int)((layerStorage & SIGN_BITS_MASK) >> 60) - 1;
+            double magValue = magBits;
+            double layerValue = layerStorage & LAYER_BITS_MASK;
+
+            if (signValue == 0 || (magValue == 0 && layerValue == 0)) {
+                SetInline(0, 0, 0);
+                return this;
+            }
+
+            // Most values reaching here are already in normalized form. Avoid the
+            // loop and the redundant SetInline rewrite in that common case.
+            if (layerValue == 0) {
+                if (magValue >= FIRST_NEG_LAYER && magValue < EXP_LIMIT) {
+                    return this;
+                }
+            }
+            else {
+                double currentAbsMag = Math.Abs(magValue);
+                if (currentAbsMag >= LAYER_DOWN && currentAbsMag < EXP_LIMIT) {
+                    return this;
+                }
+            }
+
+            if (layerValue == 0 && magValue < 0) {
+                magValue = -magValue;
+                signValue = -signValue;
+            }
+
+            if (layerValue == 0 && magValue < FIRST_NEG_LAYER) {
+                layerValue += 1;
+                magValue = Math.Log10(magValue);
+                WriteNormalizedComponents(signValue, magValue, layerValue);
+                return this;
+            }
+
+            double absmag = Math.Abs(magValue);
+            double signmag = Math.Sign(magValue);
+
+            if (absmag >= EXP_LIMIT) {
+                layerValue += 1;
+                magValue = signmag * Math.Log10(absmag);
+                WriteNormalizedComponents(signValue, magValue, layerValue);
+                return this;
+            }
+
+            while (absmag < LAYER_DOWN && layerValue > 0) {
+                layerValue -= 1;
+                if (layerValue == 0) {
+                    magValue = Math.Pow(10, magValue);
+                }
+                else {
+                    magValue = signmag * Math.Pow(10, absmag);
+                    absmag = Math.Abs(magValue);
+                    signmag = Math.Sign(magValue);
+                }
+            }
+
+            if (layerValue == 0) {
+                if (magValue < 0) {
+                    magValue = -magValue;
+                    signValue = -signValue;
+                }
+                else if (magValue == 0) {
+                    signValue = 0;
+                }
+            }
+
+            WriteNormalizedComponents(signValue, magValue, layerValue);
+            return this;
+        }
+
+        private void WriteNormalizedComponents(double signValue, double magValue, double layerValue) {
+            if (!double.IsNaN(layerValue) && !double.IsInfinity(layerValue) && layerValue > MAX_LAYER) {
+                SetExternal(signValue, magValue, layerValue);
+            }
+            else {
+                SetInline(signValue, magValue, layerValue);
+            }
+        }
+
+        private BigDouble normalizeSlow() {
             if (sign == 0 || (mag == 0 && layer == 0)) {
                 sign = 0;
                 mag = 0;
@@ -1349,12 +1433,10 @@ using UnityEngine;
             }
 
             if (layer == 0 && mag < 0) {
-                //extract sign from negative mag at layer 0
                 mag = -mag;
                 sign = -sign;
             }
 
-            //Handle shifting from layer 0 to negative layers.
             if (layer == 0 && mag < FIRST_NEG_LAYER) {
                 layer += 1;
                 mag = Math.Log10(mag);
@@ -1384,12 +1466,10 @@ using UnityEngine;
 
             if (layer == 0) {
                 if (mag < 0) {
-                    //extract sign from negative mag at layer 0
                     mag = -mag;
                     sign = -sign;
                 }
                 else if (mag == 0) {
-                    //excessive rounding can give us all zeroes
                     sign = 0;
                 }
             }
@@ -1461,9 +1541,18 @@ using UnityEngine;
                 return replaceFromBigDouble(dNegInf);
             }
 
-            mag = Math.Abs(value);
-            sign = Math.Sign(value);
-            layer = 0;
+            if (value == 0) {
+                SetInline(0, 0, 0);
+                return this;
+            }
+
+            double magnitude = Math.Abs(value);
+            if (magnitude >= FIRST_NEG_LAYER && magnitude < EXP_LIMIT) {
+                SetInline(Math.Sign(value), magnitude, 0);
+                return this;
+            }
+
+            SetInline(Math.Sign(value), magnitude, 0);
             normalize();
             return this;
         }
@@ -2199,8 +2288,10 @@ using UnityEngine;
         }
 
         public int cmpabs(BigDouble value) {
-            bool layerAInfinity = double.IsInfinity(mag);
-            bool layerBInfinity = double.IsInfinity(value.mag);
+            double magA = mag;
+            double magB = value.mag;
+            bool layerAInfinity = double.IsInfinity(magA);
+            bool layerBInfinity = double.IsInfinity(magB);
             if (layerAInfinity || layerBInfinity)
             {
                 if (layerAInfinity && layerBInfinity)
@@ -2210,8 +2301,10 @@ using UnityEngine;
                 return layerAInfinity ? 1 : -1;
             }
 
-            var layera = mag > 0 ? layer : -layer;
-            var layerb = value.mag > 0 ? value.layer : -value.layer;
+            double layerA = layer;
+            double layerB = value.layer;
+            var layera = magA > 0 ? layerA : -layerA;
+            var layerb = magB > 0 ? layerB : -layerB;
             if (layera > layerb) {
                 return 1;
             }
@@ -2220,11 +2313,11 @@ using UnityEngine;
                 return -1;
             }
 
-            if (mag > value.mag) {
+            if (magA > magB) {
                 return 1;
             }
 
-            if (mag < value.mag) {
+            if (magA < magB) {
                 return -1;
             }
 
@@ -2236,14 +2329,19 @@ using UnityEngine;
         }
 
         public bool isNan() {
-            return isNaN(sign) || isNaN(layer) || isNaN(mag);
+            return isNaN(this);
         }
 
         public bool isFinite() {
-            return isFinite(sign) && isFinite(layer) && isFinite(mag);
+            return isFinite(this);
         }
 
         public bool eq(BigDouble value) {
+            if (((layerStorage & MARKER_BITS_MASK) == NEW_FORMAT_MARKER)
+                && ((value.layerStorage & MARKER_BITS_MASK) == NEW_FORMAT_MARKER))
+            {
+                return layerStorage == value.layerStorage && magBits == value.magBits;
+            }
             return sign == value.sign && layer == value.layer && mag == value.mag;
         }
 
@@ -3521,6 +3619,7 @@ using UnityEngine;
             return (long)value;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static bool IsFinite(double value) {
             return !double.IsNaN(value) && !double.IsInfinity(value);
         }
@@ -3643,7 +3742,26 @@ using UnityEngine;
         }
 
         public BigDouble AsPercent() {
-            return div(100);
+            // Equivalent to mul(0.01), without allocating/reciprocating a
+            // temporary BigDouble for the scalar.
+            double currentLayer = layer;
+            if (!IsFinite(currentLayer)) {
+                return this;
+            }
+
+            if (sign == 0) {
+                return dZero;
+            }
+
+            if (currentLayer == 0) {
+                return fromDouble(sign * mag * 0.01);
+            }
+
+            if (currentLayer == 1) {
+                return FC(sign, 1, mag - 2);
+            }
+
+            return FC(sign, currentLayer, mag);
         }
 
         public BigDouble AsPenaltyPercent() {
@@ -3999,13 +4117,13 @@ namespace OrbQoLMod.Patches
         private const ulong FormatTag = 0x8000000000000000UL;
         private const ulong ExternalTag = 0xC000000000000000UL;
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static NewBigDouble ToNew(OldBigDouble value)
         {
             var fields = new BigDoubleOldFields { Value = value };
             ulong rawExponent = (ulong)fields.Exponent;
 
-            if ((rawExponent & FormatTagMask) == FormatTag
-                || (rawExponent & FormatTagMask) == ExternalTag)
+            if ((rawExponent & FormatTagMask) >= FormatTag)
             {
                 return new BigDoubleUnion { Old = value }.New;
             }
@@ -4013,6 +4131,7 @@ namespace OrbQoLMod.Patches
             return NewBigDouble.Normalize(fields.Mantissa, fields.Exponent);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public static OldBigDouble ToOld(NewBigDouble value)
         {
             return new BigDoubleUnion { New = value }.Old;

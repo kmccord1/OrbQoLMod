@@ -1436,6 +1436,90 @@ namespace OrbQoLMod.Patches
         }
     }
 
+    [HarmonyPatch(typeof(PlotNodeSO), "IncrementPhases")]
+    internal static class PlotNodeSO_IncrementPhases
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(PlotNodeSO __instance, float deltaTime)
+        {
+            var phaseInfos = __instance.phaseInfos;
+            if (phaseInfos == null)
+            {
+                return false;
+            }
+
+            for (int i = 0; i < phaseInfos.Count; i++)
+            {
+                __instance.IncrementPhase(phaseInfos[i], deltaTime);
+            }
+
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(PlotNodeSO), nameof(PlotNodeSO.GetPhaseInstance), new[] { typeof(PlotNodeSO.PlotNodePhases) })]
+    internal static class PlotNodeSO_GetPhaseInstance
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(
+            PlotNodeSO __instance, PlotNodeSO.PlotNodePhases phase, ref PlotNodeSO.PlotNodePhaseInstance __result)
+        {
+            var dict = __instance.phaseInstDict;
+            if (dict == null)
+            {
+                dict = new System.Collections.Generic.Dictionary<PlotNodeSO.PlotNodePhases, PlotNodeSO.PlotNodePhaseInstance>();
+                __instance.phaseInstDict = dict;
+            }
+
+            PlotNodeSO.PlotNodePhaseInstance instance;
+            if (dict.TryGetValue(phase, out instance))
+            {
+                __result = instance;
+                return false;
+            }
+
+            var instances = __instance.phaseInstances;
+            for (int i = 0; i < instances.Count; i++)
+            {
+                if (instances[i].phase == phase)
+                {
+                    instance = instances[i];
+                    dict.Add(phase, instance);
+                    __result = instance;
+                    return false;
+                }
+            }
+
+            if (UnityEngine.Application.isEditor)
+            {
+                bool hasPhase = false;
+                var phaseInfos = __instance.phaseInfos;
+                for (int i = 0; i < phaseInfos.Count; i++)
+                {
+                    if (phaseInfos[i].phase == phase)
+                    {
+                        hasPhase = true;
+                        break;
+                    }
+                }
+
+                if (!hasPhase)
+                {
+                    UnityEngine.Debug.LogWarning("No phase info exists for phase \"" + phase + "\" in plotNode \"" + __instance.GetName() + "\".");
+                    __result = null;
+                    return false;
+                }
+            }
+
+            instance = new PlotNodeSO.PlotNodePhaseInstance(phase);
+            __instance.InitializePhaseInstance(instance);
+            instances.Add(instance);
+            dict.Add(phase, instance);
+            __result = instance;
+            return false;
+        }
+    }
+
     [HarmonyPatch(typeof(PlotNodeSO), "IncrementPhase")]
     internal static class PlotNodeSO_IncrementPhase
     {

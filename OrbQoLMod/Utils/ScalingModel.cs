@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.Linq;
+using System.Runtime.CompilerServices;
 using System.Text;
 using OrbQoLMod.Patches;
 using Requirements;
@@ -36,6 +37,20 @@ namespace OrbQoLMod.CostModels
         private const int DirectSumLimit = 512;
         private static readonly HashSet<string> LoggedUnknown = new();
         [ThreadStatic] private static bool SuppressUnknownLog;
+
+        private sealed class ContainerModelCache
+        {
+            public bool Valid;
+            public ScalingModel Model;
+            public ValueModifierList RequiredXpPerLevelList;
+            public ValueModifier RequiredXpPerLevel;
+            public BigDouble PerLevelScaling;
+            public BigDouble RequiredXpBase;
+            public Func<global::BigDouble, global::BigDouble> ModifyReqFunc;
+            public bool ListMode;
+        }
+
+        private static readonly ConditionalWeakTable<ExperienceContainer, ContainerModelCache> ContainerModels = new();
 
         private readonly ScalingModelKind kind;
         private readonly BigDouble baseCost;
@@ -222,6 +237,18 @@ namespace OrbQoLMod.CostModels
                 return null;
             }
 
+            ContainerModelCache cache = ContainerModels.GetValue(container, static _ => new ContainerModelCache());
+            if (cache.Valid
+                && cache.ListMode == container.listMode
+                && ReferenceEquals(cache.RequiredXpPerLevelList, container.requiredXpPerLevelList)
+                && cache.RequiredXpPerLevel.Equals(container.requiredXpPerLevel)
+                && cache.PerLevelScaling == BigDoubleBridge.ToNew(container.perLevelScaling)
+                && cache.RequiredXpBase == BigDoubleBridge.ToNew(container.requiredXpBase)
+                && ReferenceEquals(cache.ModifyReqFunc, container.modifyReqFunc))
+            {
+                return cache.Model;
+            }
+
             ValueModifierList list;
             if (container.listMode)
             {
@@ -234,24 +261,24 @@ namespace OrbQoLMod.CostModels
 
             if (list == null || list.modifiers == null || list.modifiers.Count == 0)
             {
-                LogUnknown(context, list, BigDouble.Zero, "empty cost list");
+                LogUnknown(context ?? ExperienceContainer_Helpers.Describe(container), list, BigDouble.Zero, "empty cost list");
                 return null;
             }
 
             if (!TryDetectRoundTo(container.modifyReqFunc, out BigDouble roundTo))
             {
-                LogUnknown(context, list, BigDouble.Zero, "unsupported modifyReqFunc");
+                LogUnknown(context ?? ExperienceContainer_Helpers.Describe(container), list, BigDouble.Zero, "unsupported modifyReqFunc");
                 return null;
             }
 
             BigDouble baseValue = container.requiredXpBase;
             if (!(baseValue > 0) || BigDouble.IsNaN(baseValue))
             {
-                LogUnknown(context, list, roundTo, "invalid requiredXpBase");
+                LogUnknown(context ?? ExperienceContainer_Helpers.Describe(container), list, roundTo, "invalid requiredXpBase");
                 return null;
             }
 
-            ScalingModel model = TryCreate(list, baseValue, roundTo, context);
+            ScalingModel model = TryCreate(list, baseValue, roundTo, context, container);
             if (model == null)
             {
                 return null;
@@ -259,10 +286,18 @@ namespace OrbQoLMod.CostModels
 
             if (!Validate(model, list, baseValue))
             {
-                LogUnknown(context, list, roundTo, "model validation failed");
+                LogUnknown(context ?? ExperienceContainer_Helpers.Describe(container), list, roundTo, "model validation failed");
                 return null;
             }
 
+            cache.Model = model;
+            cache.RequiredXpPerLevelList = container.requiredXpPerLevelList;
+            cache.RequiredXpPerLevel = container.requiredXpPerLevel;
+            cache.PerLevelScaling = container.perLevelScaling;
+            cache.RequiredXpBase = container.requiredXpBase;
+            cache.ModifyReqFunc = container.modifyReqFunc;
+            cache.ListMode = container.listMode;
+            cache.Valid = true;
             return model;
         }
 
@@ -330,12 +365,13 @@ namespace OrbQoLMod.CostModels
         }
 
         private static ScalingModel TryCreate(
-            ValueModifierList list, BigDouble baseValue, BigDouble roundTo, string context)
+            ValueModifierList list, BigDouble baseValue, BigDouble roundTo, string context,
+            ExperienceContainer contextContainer = null)
         {
             if (!TryGetSingleOrderStack(list, out Dictionary<ValueModifier.ValueModifierType, BigDouble> mods,
                     out Dictionary<ValueModifier.ValueModifierType, BigDouble> exps, out string reason))
             {
-                LogUnknown(context, list, roundTo, reason);
+                LogUnknown(context ?? (contextContainer != null ? ExperienceContainer_Helpers.Describe(contextContainer) : null), list, roundTo, reason);
                 return null;
             }
 
@@ -373,7 +409,7 @@ namespace OrbQoLMod.CostModels
             {
                 if (!(stacking > 1))
                 {
-                    LogUnknown(context, list, roundTo, "geometric ratio <= 1");
+                    LogUnknown(context ?? (contextContainer != null ? ExperienceContainer_Helpers.Describe(contextContainer) : null), list, roundTo, "geometric ratio <= 1");
                     return null;
                 }
                 kind = ScalingModelKind.Geometric;
@@ -397,7 +433,7 @@ namespace OrbQoLMod.CostModels
             {
                 if (!(stacking > 1))
                 {
-                    LogUnknown(context, list, roundTo, "geometric ratio <= 1");
+                    LogUnknown(context ?? (contextContainer != null ? ExperienceContainer_Helpers.Describe(contextContainer) : null), list, roundTo, "geometric ratio <= 1");
                     return null;
                 }
                 kind = ScalingModelKind.LinearGeometric;
@@ -412,7 +448,7 @@ namespace OrbQoLMod.CostModels
             {
                 if (!(stacking > 2))
                 {
-                    LogUnknown(context, list, roundTo, "geometric reduction ratio must be > 2");
+                    LogUnknown(context ?? (contextContainer != null ? ExperienceContainer_Helpers.Describe(contextContainer) : null), list, roundTo, "geometric reduction ratio must be > 2");
                     return null;
                 }
                 kind = ScalingModelKind.GeometricReduction;
@@ -427,7 +463,7 @@ namespace OrbQoLMod.CostModels
             {
                 if (!(stacking > 1) || exponent == 0)
                 {
-                    LogUnknown(context, list, roundTo, "invalid exponent stack");
+                    LogUnknown(context ?? (contextContainer != null ? ExperienceContainer_Helpers.Describe(contextContainer) : null), list, roundTo, "invalid exponent stack");
                     return null;
                 }
                 kind = ScalingModelKind.ExponentialQuadratic;
@@ -443,7 +479,7 @@ namespace OrbQoLMod.CostModels
             {
                 if (!(stacking > 2) || exponent == 0)
                 {
-                    LogUnknown(context, list, roundTo, "invalid exponent/reduction stack");
+                    LogUnknown(context ?? (contextContainer != null ? ExperienceContainer_Helpers.Describe(contextContainer) : null), list, roundTo, "invalid exponent/reduction stack");
                     return null;
                 }
                 kind = ScalingModelKind.ExponentialQuadraticReduction;
@@ -458,7 +494,7 @@ namespace OrbQoLMod.CostModels
             {
                 if (!(diminishing > 0) || exponent <= 0)
                 {
-                    LogUnknown(context, list, roundTo, "invalid quadratic stack");
+                    LogUnknown(context ?? (contextContainer != null ? ExperienceContainer_Helpers.Describe(contextContainer) : null), list, roundTo, "invalid quadratic stack");
                     return null;
                 }
                 kind = ScalingModelKind.Quadratic;
@@ -469,7 +505,7 @@ namespace OrbQoLMod.CostModels
             }
 
             LogUnknown(
-                context, list, roundTo,
+                context ?? (contextContainer != null ? ExperienceContainer_Helpers.Describe(contextContainer) : null), list, roundTo,
                 $"unsupported stack mods={modCount} exps={expCount} baseMod={baseExponent}");
             return null;
         }
@@ -558,7 +594,15 @@ namespace OrbQoLMod.CostModels
 
         private static int CountNonZero(Dictionary<ValueModifier.ValueModifierType, BigDouble> mods)
         {
-            return mods.Values.Count(value => value != 0);
+            int count = 0;
+            foreach (BigDouble value in mods.Values)
+            {
+                if (value != 0)
+                {
+                    count++;
+                }
+            }
+            return count;
         }
 
         public BigDouble CostAt(BigDouble level)
@@ -1784,7 +1828,15 @@ namespace OrbQoLMod.CostModels
                 BigDouble expected;
                 try
                 {
-                    expected = BigDoubleBridge.ToNew(list.MultiplyScalar(level).Adjust(baseCost));
+                    if (list.exponents != null && list.exponents.Count != 0)
+                    {
+                        expected = BigDoubleBridge.ToNew(list.MultiplyScalar(level).Adjust(baseCost));
+                    }
+                    else
+                    {
+                        expected = ValueModifier_Helpers.AdjustWithScaled(
+                            list.modifiers, level, BigDoubleBridge.ToNew(baseCost));
+                    }
                 }
                 catch
                 {

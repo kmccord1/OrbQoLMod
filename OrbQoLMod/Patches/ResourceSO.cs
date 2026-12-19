@@ -691,8 +691,38 @@ namespace OrbQoLMod.Patches
         }
     }
 
+    [HarmonyPatch(typeof(ResourceSO), nameof(ResourceSO.ApplyPerQuantityEffects))]
+    public static class ResourceSO_ApplyPerQuantityEffects
+    {
+        [HarmonyPrefix]
+        public static bool Prefix(ResourceSO __instance)
+        {
+            if (__instance.perQuantityEffects.Count > 0 && __instance.visible)
+            {
+                BigDouble effectQuantity = __instance.GetEffectQuantity();
+                if (!BigDouble.IsNaN(effectQuantity))
+                {
+                    ScalingInfo scalingInfo = ResourceSO_Helpers.GetEffectScaling();
+                    List<PersistentEffectDeprecated.Property> effects = __instance.perQuantityEffects;
+                    for (int i = 0; i < effects.Count; i++)
+                    {
+                        effects[i].ApplyEffects(scalingInfo, effectQuantity);
+                    }
+                }
+            }
+            return false;
+        }
+    }
+
     public static class ResourceSO_Helpers
     {
+        private static readonly ScalingInfo EffectScaling = ScalingInfo.Basic(1, 100);
+
+        public static ScalingInfo GetEffectScaling()
+        {
+            return EffectScaling;
+        }
+
         private sealed class AppliedLevelsBox
         {
             public BigDouble Value;

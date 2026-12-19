@@ -1,4 +1,5 @@
 using HarmonyLib;
+using System.Collections.Generic;
 using System.Diagnostics;
 
 namespace OrbQoLMod.Patches
@@ -33,6 +34,34 @@ namespace OrbQoLMod.Patches
             if (leveled)
             {
                 GlobalVariables.GetLevelPurchaseSfx().Play();
+            }
+            return false;
+        }
+    }
+
+    [HarmonyPatch(typeof(SpellManager), "CheckExceededBandwidth")]
+    internal static class SpellManager_CheckExceededBandwidth
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(SpellManager __instance)
+        {
+            bool flag = false;
+            List<ResourceSO> weights = __instance.spellWeightVariables.ToList();
+            for (int i = 0; i < weights.Count; i++)
+            {
+                if (weights[i].UsageExceedsMaximum())
+                {
+                    flag = true;
+                    break;
+                }
+            }
+            if (!__instance.overEncumbered & flag)
+            {
+                __instance.ApplyOverEncumbrance();
+            }
+            else if (__instance.overEncumbered && !flag)
+            {
+                __instance.RemoveOverEncumbrance();
             }
             return false;
         }

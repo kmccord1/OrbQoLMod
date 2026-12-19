@@ -12,6 +12,7 @@ This is a BepInEx 5 plugin for **Orb of Creation**. It uses **HarmonyX** (the Ha
 
 ## Working rules (read first)
 
+- **Keep personal information and runtime process IDs out of tracked files.** Local usernames, real names, email addresses, machine-specific paths, credentials/tokens, and process IDs (PIDs) from test or profiling runs are private runtime details, not project data. Before staging or committing (REMINDER: dont do this yourself unless user asks), review the complete diff and search tracked files for these values; use placeholders such as `C:/Users/<User>/...`, environment variables, or relative paths in docs, scripts, and code. Keep raw logs, captures, dumps, validation reports, and diagnostic output containing usernames, local paths, or PIDs under ignored `profiles/`, not in tracked files, test fixtures, commit messages, or PR text. If any sensitive or transient identifier reaches a commit, redact it and rewrite the affected commit(s): deleting it in a later commit is not enough because history retains it. If the commit was already pushed, tell the user; do not rewrite the remote yourself.
 - **BigDouble work must be O(1).** Patches that handle BigDouble values must not loop, recurse, or iterate over any value-derived range, including magnitude, layer (layers can be as large as `1e308`), level, or quantity. Otherwise they become unusable at extreme values. Tie-break priority is accuracy first, performance second, while keeping implementations O(1) wherever possible. **This mostly applies to ANY work done in this mod, prioritize one-shot O(1), over a lazy low-effort binary search.**
 - **BreakEternity's BigDouble math can be unrepresentable at layers >0 and <0.** Operations such as adding, subtracting, multiplying, dividing can mean absolutely nothing againt extremely large values such as ee10 or greater. Make sure BigDouble work does not break on larger layers and works in the full layers 0 - 1.79e308 range, including tiny layers like -1 and lower.
 - **Do not introduce new save fields for BE sidecars** (for example `____BD` or `____BIG` fields). Keep the existing save schema; serialize sidecar values through existing fields/compatible JSON values, never by adding new persistent members to game save data types.
@@ -289,14 +290,12 @@ Rules for this project:
 
 The BigDouble redirects in `Patches/BigDouble.cs` follow these rules. Preserve them when adding new patches.
 
-## CPU and memory profiling (required for runtime code changes)
-
-Profiling is part of editing this project, not only something to do after a performance report. For **every runtime project-code change** (patches, math helpers, UI/update loops, data structures, serialization, or anything that could affect startup/gameplay work or allocations), the agent must check **both** profilers for the target and report what they showed:
+## CPU and memory profiling (follow this when looking for optimization targets)
 
 - **CPU performance — Superluminal Performance.** Use it to find and compare real CPU hot functions/call paths: sampled native + managed stacks, thread activity, exclusive/inclusive time. It is the CPU profiler. Follow the linked DSH Superluminal MCP tools; they analyze saved captures.
 - **Memory — Owlcat Mono Profiler.** Use it to find and compare managed allocation types/call stacks, heap growth, and the process committed/working-set/GC-heap series. It is the memory profiler. Use `scripts/OwlcatQuery.ps1` on saved `.owl` captures.
 
-Both checks are required for runtime code changes. A lower CPU number does not show an allocation improvement, a smaller heap/growth result does not show a CPU improvement, and a passing build or functional test shows neither. Read [docs/PROFILING.md](docs/PROFILING.md) for the installed layout, commands, limitations, and validation evidence before using the tools.
+A lower CPU number does not show an allocation improvement, a smaller heap/growth result does not show a CPU improvement, and a passing build or functional test shows neither. Read [docs/PROFILING.md](docs/PROFILING.md) for the installed layout, commands, limitations, and validation evidence before using the tools.
 
 ### Required workflow
 
@@ -363,6 +362,5 @@ The game does not exit on its own; terminate only the `-testsave` process tree (
 4. Check the return type and `this` type: if either is a struct, follow the struct-corruption rules above.
 5. Build with `dotnet build OrbQoLMod/OrbQoLMod.csproj`.
 6. Testing: agents must ONLY run headless checks, `-batchmode -nographics -logFile <path>`. For gameplay/save changes, always test with a real save using `-testsave` (prefer `scripts/TestSave.ps1`) and wait for `[TestSave] READY` with `save-loaded=True`; confirm the real save files are unchanged and the temp save was written. Never launch the game in windowed mode. Windowed tests (for example UI/tooltip verification) have to be run by the user; ask them to test and report back.
-7. Profiling: for every runtime code change, check both CPU with Superluminal and memory with Owlcat under **CPU and memory profiling** above. Ask the user for baseline/candidate windowed captures, analyze both saved results, and report CPU hot-path and memory-growth evidence. Builds, headless tests, or a single profiler alone are not substitutes; state clearly when live validation is still pending.
 8. Remove temporary debug logging before finishing.
 9. Keep Harmony-bound types on `global::BigDouble`; use the per-file BE alias for the math and layer-aware skips.

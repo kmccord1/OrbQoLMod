@@ -954,4 +954,28 @@ namespace OrbQoLMod.Patches
             return false;
         }
     }
+
+    [HarmonyPatch(typeof(ConsumableSO), nameof(ConsumableSO.IsUsing))]
+    internal static class ConsumableSO_IsUsing
+    {
+        [HarmonyPrefix]
+        private static bool Prefix(ConsumableSO __instance, ref bool __result)
+        {
+            List<ConsumableUsage> usages = __instance.consumableUsages;
+            if (usages != null)
+            {
+                for (int i = 0; i < usages.Count; i++)
+                {
+                    ConsumableUsage usage = usages[i];
+                    if (usage != null && usage.IsEngaged())
+                    {
+                        __result = true;
+                        return false;
+                    }
+                }
+            }
+            __result = false;
+            return false;
+        }
+    }
 }
